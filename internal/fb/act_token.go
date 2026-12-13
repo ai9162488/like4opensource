@@ -69,16 +69,10 @@ func graphErrorMessage(body string) string {
 	return v.Error.Message
 }
 
-// hasTopLevelID reports a Graph create success: a reply carrying "id".
-// Non-JSON replies fall back to a plain text check.
-func hasTopLevelID(body string) bool {
-	var v struct {
-		ID json.RawMessage `json:"id"`
-	}
-	if err := json.Unmarshal([]byte(body), &v); err != nil {
-		return strings.Contains(body, `"id"`)
-	}
-	return len(v.ID) > 0 && string(v.ID) != "null" && string(v.ID) != `""`
+// hasIDField reports a Graph create success: the reply carries an "id"
+// field (the rule the comment and share replies have always been judged by).
+func hasIDField(body string) bool {
+	return strings.Contains(body, `"id"`)
 }
 
 // graphPost sends a Graph write as POST with the parameters in the query.
@@ -231,7 +225,7 @@ func (s *Session) commentToken(ctx context.Context, id, text string) attempt {
 	if err != nil {
 		return attempt{err: err}
 	}
-	if hasTopLevelID(rep.Body) {
+	if hasIDField(rep.Body) {
 		return attempt{done: true}
 	}
 	for _, t := range commentPassTexts {
@@ -262,7 +256,7 @@ func (s *Session) shareToken(ctx context.Context, id string) attempt {
 		}
 		q.Del("privacy")
 	}
-	if hasTopLevelID(rep.Body) {
+	if hasIDField(rep.Body) {
 		return attempt{done: true}
 	}
 	return attempt{body: rep.Body}

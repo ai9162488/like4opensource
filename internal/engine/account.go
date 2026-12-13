@@ -24,10 +24,11 @@ type loop struct {
 	name       string
 	w          Worker
 	isPage     bool
-	checkedAt  time.Time // last good login check (zero: due now)
-	netFails   int       // consecutive network failures
-	failStreak int       // consecutive Failed outcomes
-	badReqs    int       // consecutive BAD_REQUEST answers to a fetch
+	checkedAt  time.Time     // last good login check (zero: due now)
+	netFails   int           // consecutive network failures
+	failStreak int           // consecutive Failed outcomes
+	badReqs    int           // consecutive BAD_REQUEST answers to a fetch
+	badBase    time.Duration // job delay drawn at the first of them (doubled after)
 	day        string
 	earned     float64
 	jobs       int
@@ -263,7 +264,10 @@ func (r *Runner) badRequest(lp *loop) next {
 		r.pauseAccount(lp.acc.UID, r.d.Now().Add(failPauseFor), noteBadReqPause)
 		return next{wait: failPauseFor, state: Paused, note: noteBadReqPause}
 	}
-	wait := r.jobDelay() << (lp.badReqs - 1)
+	if lp.badReqs == 1 {
+		lp.badBase = r.jobDelay()
+	}
+	wait := lp.badBase << (lp.badReqs - 1)
 	if wait > failPauseFor || wait <= 0 {
 		wait = failPauseFor
 	}

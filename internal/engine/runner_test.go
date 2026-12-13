@@ -1154,3 +1154,18 @@ func TestBadRequestStreakResetsOnGoodFetch(t *testing.T) {
 		t.Fatalf("waits = %v, want %v", got, want)
 	}
 }
+
+// With a random job delay the waits still double one base value.
+func TestBadRequestDoublesOneBase(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.setSettings(func(s *vault.Settings) { s.DelayMinSec, s.DelayMaxSec = 8, 15 })
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		return nil, &l4l.APIError{Code: l4l.CodeBadRequest}
+	}
+	e.r.Start("1001")
+	waitFor(t, "5 fetches", func() bool { return len(e.api.fetchesFor("1001")) >= 5 })
+	d := durations(e.sleeper.forUID("1001"))[:4]
+	if d[0] < 8*time.Second || d[0] > 15*time.Second || d[1] != 2*d[0] || d[2] != 4*d[0] || d[3] != 8*d[0] {
+		t.Fatalf("waits %v do not double one base", d)
+	}
+}

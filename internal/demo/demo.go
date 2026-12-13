@@ -317,16 +317,33 @@ func (d *Demo) chance(p float64) bool {
 // ---- like4likes ----
 
 // API is the fake like4likes task API.
-type API struct{ d *Demo }
+type API struct {
+	d     *Demo
+	token string
+}
 
-// API returns the fake like4likes client (any token is accepted).
-func (d *Demo) API() *API { return &API{d} }
+// API returns the fake like4likes client for a token that is accepted.
+func (d *Demo) API() *API { return d.APIFor("demo-token") }
+
+// APIFor returns the fake client for a token. Me refuses a token that is
+// shorter than 8 characters or contains "bad" or "wrong" (any case), exactly
+// like the real API refuses a wrong token (HTTP 401 DENIED).
+func (d *Demo) APIFor(token string) *API { return &API{d: d, token: token} }
 
 // Me returns the demo profile; the balance grows with reported jobs.
 func (a *API) Me(ctx context.Context) (l4l.Profile, error) {
+	if tokenRefused(a.token) {
+		return l4l.Profile{}, &l4l.APIError{Code: l4l.CodeDenied, HTTP: 401}
+	}
 	a.d.mu.Lock()
 	defer a.d.mu.Unlock()
 	return l4l.Profile{Username: "mike_r", Balance: a.d.balance, Currency: "USDCoin"}, nil
+}
+
+// tokenRefused reports whether the demo treats a token as wrong.
+func tokenRefused(token string) bool {
+	t := strings.ToLower(token)
+	return len(token) < 8 || strings.Contains(t, "bad") || strings.Contains(t, "wrong")
 }
 
 // Job targets per kind, shown in the feed and on the rows.

@@ -165,3 +165,19 @@ func TestPastedLoginsGetStableAccounts(t *testing.T) {
 		t.Errorf("expired seeded login: %v", err)
 	}
 }
+
+func TestMeRefusesBadTokens(t *testing.T) {
+	d := New()
+	for _, tok := range []string{"", "short", "1234567", "my-BAD-token-123", "Wrong-token-1234", "xxwrongxx"} {
+		_, err := d.APIFor(tok).Me(context.Background())
+		var ae *l4l.APIError
+		if !errors.As(err, &ae) || ae.Code != l4l.CodeDenied || ae.HTTP != 401 {
+			t.Errorf("token %q: err = %v, want DENIED 401", tok, err)
+		}
+	}
+	for _, tok := range []string{"12345678", "abcdef-token-123"} {
+		if _, err := d.APIFor(tok).Me(context.Background()); err != nil {
+			t.Errorf("token %q refused: %v", tok, err)
+		}
+	}
+}

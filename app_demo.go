@@ -28,7 +28,7 @@ func newDemoApp() (*App, error) {
 	store.Logger().Info("app: demo mode", "dir", dir)
 	return newApp(appDeps{
 		Store:  store,
-		NewAPI: func(string) likeAPI { return d.API() },
+		NewAPI: func(token string) likeAPI { return d.APIFor(token) },
 		NewRunner: func(ed engine.Deps) runner {
 			ed.NewWorker = func(acc vault.Account) engine.Worker { return d.NewWorker(acc) }
 			return engine.NewRunner(ed)

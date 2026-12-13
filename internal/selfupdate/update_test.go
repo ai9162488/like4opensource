@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -144,5 +145,92 @@ func TestDownloadTooLargeAndCancel(t *testing.T) {
 	cancel()
 	if _, err := Download(ctx, rel, dir); err == nil {
 		t.Fatal("want ctx error")
+	}
+}
+
+func TestRedirectDowngradeRefused(t *testing.T) {
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"version":"9.9.9"}`)
+	}))
+	defer plain.Close()
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/x.exe", http.StatusFound)
+	}))
+	defer tls.Close()
+	oldT := baseTransport
+	baseTransport = tls.Client().Transport
+	allowInsecure = false
+	defer func() { baseTransport = oldT; allowInsecure = true }()
+
+	if rel, err := Check(context.Background(), tls.URL, "1.0.0"); err == nil || rel != nil {
+		t.Fatalf("manifest downgrade must fail: %v %v", rel, err)
+	}
+	rel := &Release{Version: "1.0.0", URL: tls.URL + "/a.exe", SHA256: sum([]byte(`{"version":"9.9.9"}`))}
+	dir := t.TempDir()
+	if _, err := Download(context.Background(), rel, dir); err == nil {
+		t.Fatal("download downgrade must fail")
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Fatal("files left")
+	}
+}
+
+func TestCheckRequiresHTTPS(t *testing.T) {
+	allowInsecure = false
+	defer func() { allowInsecure = true }()
+	if _, err := Check(context.Background(), "http://example.com/latest.json", "1.0.0"); err == nil {
+		t.Fatal("http manifest must be rejected")
+	}
+}
+
+func TestRedirectLimit(t *testing.T) {
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/again", http.StatusFound)
+	}))
+	defer srv.Close()
+	if _, err := Check(context.Background(), srv.URL, "1.0.0"); err == nil {
+		t.Fatal("want redirect limit error")
+	}
+}
+
+func TestFileName(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://h/a/../b.exe":           "b.exe",
+		"https://h/%2e%2e%2fx.exe":       "x.exe",
+		"https://h/dl/a.exe?f=..\\c.exe": "a.exe",
+		"https://h/setup.msi":            "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/setup":                "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/nul.exe":              "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/COM1.exe":             "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/lpt9.EXE":             "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/..%5Cx.exe":           "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/":                     "Like4LikesTool-setup-1.2.0.exe",
+	} {
+		u, _ := url.Parse(raw)
+		if got := fileName(u, "v1.2.0"); got != want {
+			t.Errorf("%s: got %q want %q", raw, got, want)
+		}
+	}
+}
+
+func TestDownloadChunkedOversize(t *testing.T) {
+	old := maxDownload
+	maxDownload = 10
+	defer func() { maxDownload = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for i := 0; i < 5; i++ {
+			w.Write([]byte("0123456789"))
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	rel := &Release{Version: "1.0.0", URL: srv.URL + "/a.exe", SHA256: sum(nil)}
+	if _, err := Download(context.Background(), rel, dir); err == nil {
+		t.Fatal("want size error")
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Fatal("files left")
 	}
 }

@@ -65,6 +65,41 @@ func parseVersion(s string) ([3]int, bool) {
 	return v, true
 }
 
+// baseTransport is shared by all requests; tests replace it to trust a TLS test server.
+var baseTransport http.RoundTripper = &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	TLSHandshakeTimeout:   30 * time.Second,
+	ResponseHeaderTimeout: 30 * time.Second,
+}
+
+// newClient returns a client that never follows a redirect off https
+// (unless allowInsecure) and stops after 5 hops.
+func newClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: baseTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("selfupdate: too many redirects")
+			}
+			if req.URL.Scheme != "https" && !allowInsecure {
+				return errors.New("selfupdate: redirect to non-https URL refused")
+			}
+			return nil
+		},
+	}
+}
+
+func requireHTTPS(u *url.URL) error {
+	if u.Host == "" {
+		return errors.New("selfupdate: invalid URL")
+	}
+	if u.Scheme != "https" && !(allowInsecure && u.Scheme == "http") {
+		return errors.New("selfupdate: URL must be https")
+	}
+	return nil
+}
+
 func isNewer(remote, current string) bool {
 	r, ok := parseVersion(remote)
 	if !ok {
@@ -82,16 +117,22 @@ func isNewer(remote, current string) bool {
 	return false
 }
 
-// Check fetches the manifest at url and returns the release when it is newer
+// Check fetches the manifest at manifestURL and returns the release when it is newer
 // than current. It returns nil, nil when there is nothing newer (including a
 // malformed version on either side).
-func Check(ctx context.Context, url, current string) (*Release, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func Check(ctx context.Context, manifestURL, current string) (*Release, error) {
+	mu, err := url.Parse(manifestURL)
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	if err := requireHTTPS(mu); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := newClient(30 * time.Second).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -109,12 +150,35 @@ func Check(ctx context.Context, url, current string) (*Release, error) {
 	return &rel, nil
 }
 
-func fileName(u *url.URL, version string) string {
-	name := path.Base(u.Path)
-	if name == "" || name == "." || name == "/" || strings.ContainsAny(name, `\/:`) || strings.Contains(name, "..") {
-		return "Like4LikesTool-setup-" + strings.TrimPrefix(strings.TrimSpace(version), "v") + ".exe"
+var deviceNames = map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": true}
+
+func safeName(name string) bool {
+	if name == "" || !strings.HasSuffix(strings.ToLower(name), ".exe") || strings.Contains(name, "..") {
+		return false
 	}
-	return name
+	if strings.ContainsAny(name, "\\/:*?\"<>|") {
+		return false
+	}
+	for _, c := range name {
+		if c < 0x20 {
+			return false
+		}
+	}
+	stem := strings.ToUpper(name[:strings.IndexByte(name, '.')])
+	if deviceNames[stem] {
+		return false
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9' {
+		return false
+	}
+	return true
+}
+
+func fileName(u *url.URL, version string) string {
+	if name := path.Base(u.Path); safeName(name) {
+		return name
+	}
+	return "Like4LikesTool-setup-" + strings.TrimPrefix(strings.TrimSpace(version), "v") + ".exe"
 }
 
 // Download streams the installer into dir, verifies its SHA-256 and returns
@@ -124,11 +188,11 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 		return "", errors.New("selfupdate: nil release")
 	}
 	u, err := url.Parse(rel.URL)
-	if err != nil || u.Host == "" {
+	if err != nil {
 		return "", errors.New("selfupdate: invalid installer URL")
 	}
-	if u.Scheme != "https" && !(allowInsecure && u.Scheme == "http") {
-		return "", errors.New("selfupdate: installer URL must be https")
+	if err := requireHTTPS(u); err != nil {
+		return "", err
 	}
 	want := strings.ToLower(strings.TrimSpace(rel.SHA256))
 	if b, err := hex.DecodeString(want); err != nil || len(b) != sha256.Size {
@@ -144,7 +208,7 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newClient(0).Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -190,6 +254,10 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 
 // RunInstaller starts the installer silently and returns without waiting.
 // The caller should quit the app afterwards.
-func RunInstaller(path string) error {
-	return exec.Command(path, "/S").Start()
+func RunInstaller(installerPath string) error {
+	cmd := exec.Command(installerPath, "/S")
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }

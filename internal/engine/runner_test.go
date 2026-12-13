@@ -1172,3 +1172,41 @@ func TestBadRequestDoublesOneBase(t *testing.T) {
 		t.Fatalf("waits %v do not double one base", d)
 	}
 }
+
+// Holds never last longer than they can be set: a damaged holds.json or a
+// clock set back cannot keep an account held for days.
+func TestHoldsCappedOnLoadAndClockBack(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	now := e.clock.Now()
+	far := now.Add(48 * time.Hour)
+	if err := e.store.SaveHolds(vault.Holds{
+		Blocks: map[string]map[string]time.Time{"1001": {"love": far}},
+		Pauses: map[string]vault.Pause{"1001": {Until: far, Note: noteFailPause}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r := e.restartRunner()
+	r.mu.Lock()
+	b, p := r.blocks["1001"]["love"], r.pauses["1001"].Until
+	r.mu.Unlock()
+	if b.After(now.Add(kindBlockFor)) || p.After(now.Add(failPauseFor)) {
+		t.Fatalf("after load: block ends %v, pause ends %v (now %v)", b, p, now)
+	}
+
+	// Holds made now, then the clock goes back 3 days.
+	r.blockKinds("1001", []string{"follow"}, now.Add(kindBlockFor))
+	r.pauseAccount("1001", now.Add(failPauseFor), noteFailPause)
+	back := now.Add(-72 * time.Hour)
+	if got := r.pausedNow("1001", back); got.Until.After(back.Add(failPauseFor)) {
+		t.Fatalf("pause after clock back ends %v, want at most %v", got.Until, back.Add(failPauseFor))
+	}
+	if !r.blockedNow("1001", back)["follow"] {
+		t.Fatal("block lost after clock back")
+	}
+	r.mu.Lock()
+	fu := r.blocks["1001"]["follow"]
+	r.mu.Unlock()
+	if fu.After(back.Add(kindBlockFor)) {
+		t.Fatalf("block after clock back ends %v, want at most %v", fu, back.Add(kindBlockFor))
+	}
+}

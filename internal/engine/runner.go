@@ -171,15 +171,26 @@ func (r *Runner) loadHolds() {
 				if r.blocks[uid] == nil {
 					r.blocks[uid] = map[string]time.Time{}
 				}
-				r.blocks[uid][k] = until
+				r.blocks[uid][k] = capUntil(until, now, kindBlockFor)
 			}
 		}
 	}
 	for uid, p := range h.Pauses {
 		if now.Before(p.Until) {
+			p.Until = capUntil(p.Until, now, failPauseFor)
 			r.pauses[uid] = p
 		}
 	}
+}
+
+// capUntil keeps a hold end at most max after now. No hold is ever set
+// longer than that, so a later end only comes from a clock set back or a
+// damaged holds.json; the account must not stay held for days.
+func capUntil(until, now time.Time, max time.Duration) time.Time {
+	if limit := now.Add(max); until.After(limit) {
+		return limit
+	}
+	return until
 }
 
 // saveHolds writes the current blocks and pauses (ended ones left out).
@@ -574,6 +585,8 @@ func (r *Runner) pausedNow(uid string, now time.Time) vault.Pause {
 		return vault.Pause{}
 	}
 	if now.Before(p.Until) {
+		p.Until = capUntil(p.Until, now, failPauseFor)
+		r.pauses[uid] = p
 		return p
 	}
 	delete(r.pauses, uid)
@@ -588,6 +601,7 @@ func (r *Runner) blockedNow(uid string, now time.Time) map[string]bool {
 	for k, until := range r.blocks[uid] {
 		if now.Before(until) {
 			out[k] = true
+			r.blocks[uid][k] = capUntil(until, now, kindBlockFor)
 		} else {
 			delete(r.blocks[uid], k)
 		}

@@ -1,0 +1,1 @@
+{"error":{"message":"Error validating access token: The user is enrolled in a blocking, logged-in checkpoint","type":"OAuthException","code":190,"error_subcode":490,"fbtrace_id":"AbCdEf128"}}

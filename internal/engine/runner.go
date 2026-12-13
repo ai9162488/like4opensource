@@ -62,6 +62,7 @@ const (
 	invalidWait    = 30 * time.Second
 	maxNetFails    = 3
 	maxFailStreak  = 10
+	maxBadRequests = 5
 	maxParallel    = 50
 	claimKeep      = 30 * time.Minute
 	claimPruneAt   = 4096
@@ -83,7 +84,10 @@ type Runner struct {
 	claimed    map[string]time.Duration        // job id -> mono time it was taken
 	autoAdded  map[string]bool                 // uids accounts/add accepted after ACCOUNT_INVALID
 	blocks     map[string]map[string]time.Time // uid -> kind -> blocked until (wall clock)
+	pauses     map[string]vault.Pause          // uid -> no fetch before Until (wall clock)
 	listeners  []func()
+
+	holdMu sync.Mutex // serialises holds.json writes (snapshot + write)
 
 	wg      sync.WaitGroup
 	randMu  sync.Mutex
@@ -143,9 +147,71 @@ func NewRunner(d Deps) *Runner {
 		claimed:   map[string]time.Duration{},
 		autoAdded: map[string]bool{},
 		blocks:    map[string]map[string]time.Time{},
+		pauses:    map[string]vault.Pause{},
 	}
 	r.pool = &slotPool{limit: r.parallel}
+	r.loadHolds()
 	return r
+}
+
+// loadHolds restores the kind blocks and pauses saved by an earlier run,
+// dropping the ones that have ended.
+func (r *Runner) loadHolds() {
+	if r.d.Store == nil {
+		return
+	}
+	h, err := r.d.Store.LoadHolds()
+	if err != nil {
+		r.log().Warn("engine: load holds", "err", err)
+	}
+	now := r.d.Now()
+	for uid, kinds := range h.Blocks {
+		for k, until := range kinds {
+			if now.Before(until) {
+				if r.blocks[uid] == nil {
+					r.blocks[uid] = map[string]time.Time{}
+				}
+				r.blocks[uid][k] = until
+			}
+		}
+	}
+	for uid, p := range h.Pauses {
+		if now.Before(p.Until) {
+			r.pauses[uid] = p
+		}
+	}
+}
+
+// saveHolds writes the current blocks and pauses (ended ones left out).
+// Writes are serialised so an older snapshot never overwrites a newer one.
+func (r *Runner) saveHolds() {
+	if r.d.Store == nil {
+		return
+	}
+	r.holdMu.Lock()
+	defer r.holdMu.Unlock()
+	now := r.d.Now()
+	h := vault.Holds{Blocks: map[string]map[string]time.Time{}, Pauses: map[string]vault.Pause{}}
+	r.mu.Lock()
+	for uid, kinds := range r.blocks {
+		for k, until := range kinds {
+			if now.Before(until) {
+				if h.Blocks[uid] == nil {
+					h.Blocks[uid] = map[string]time.Time{}
+				}
+				h.Blocks[uid][k] = until
+			}
+		}
+	}
+	for uid, p := range r.pauses {
+		if now.Before(p.Until) {
+			h.Pauses[uid] = p
+		}
+	}
+	r.mu.Unlock()
+	if err := r.d.Store.SaveHolds(h); err != nil {
+		r.log().Warn("engine: save holds", "err", err)
+	}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -241,11 +307,11 @@ func (r *Runner) RunAll() {
 		case !acc.Enabled || acc.State == Off:
 			a.acc = acc
 			a.status.State, a.status.Note = Off, ""
-		case loginDead(acc.State):
+		case loginDead(acc.State) || acc.State == WrongAccount:
 			a.acc = acc
 			a.status.State, a.status.Note = acc.State, acc.StateNote
-		case loginDead(a.status.State) && a.acc.Secret == acc.Secret:
-			// Dead in this session and not updated since: leave it.
+		case (loginDead(a.status.State) || a.status.State == WrongAccount) && a.acc.Secret == acc.Secret:
+			// Dead (or someone else's) in this session and not updated since: leave it.
 		default:
 			r.startLocked(a, acc)
 		}
@@ -464,11 +530,10 @@ func (r *Runner) setAutoAdded(uid string) {
 }
 
 // blockKinds keeps kinds out of an account's requests until the given time.
-// Blocks are kept per uid for the life of the process, so Stop/Start or
-// Remove and re-add do not forget them.
+// Blocks are kept per uid and saved, so Stop/Start, Remove and re-add or an
+// app restart do not forget them.
 func (r *Runner) blockKinds(uid string, kinds []string, until time.Time) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	m := r.blocks[uid]
 	if m == nil {
 		m = map[string]time.Time{}
@@ -477,6 +542,33 @@ func (r *Runner) blockKinds(uid string, kinds []string, until time.Time) {
 	for _, k := range kinds {
 		m[k] = until
 	}
+	r.mu.Unlock()
+	r.saveHolds()
+}
+
+// pauseAccount keeps uid from fetching until the given time (saved, like
+// the kind blocks).
+func (r *Runner) pauseAccount(uid string, until time.Time, note string) {
+	r.mu.Lock()
+	r.pauses[uid] = vault.Pause{Until: until, Note: note}
+	r.mu.Unlock()
+	r.saveHolds()
+}
+
+// pausedNow returns the pause of uid that is still running (zero when none),
+// dropping an ended one.
+func (r *Runner) pausedNow(uid string, now time.Time) vault.Pause {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	p, ok := r.pauses[uid]
+	if !ok {
+		return vault.Pause{}
+	}
+	if now.Before(p.Until) {
+		return p
+	}
+	delete(r.pauses, uid)
+	return vault.Pause{}
 }
 
 // blockedNow returns the kinds still blocked for uid, dropping expired ones.

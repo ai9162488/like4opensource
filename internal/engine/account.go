@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type loop struct {
 	checkedAt  time.Time // last good login check (zero: due now)
 	netFails   int       // consecutive network failures
 	failStreak int       // consecutive Failed outcomes
+	badReqs    int       // consecutive BAD_REQUEST answers to a fetch
 	day        string
 	earned     float64
 	jobs       int
@@ -117,8 +119,20 @@ func (r *Runner) finish(a *acctRun, h *runHandle) {
 // sticky states survive the end of a run: the user must act on them (Off is
 // set by RunAll for disabled accounts and must not turn back into Ready).
 func sticky(state string) bool {
-	return loginDead(state) || state == ProxyFailed || state == NotAccepted || state == Off
+	return loginDead(state) || state == ProxyFailed || state == NotAccepted || state == WrongAccount || state == Off
 }
+
+// WrongAccountNote explains a WrongAccount state; uid is the account the
+// login really belongs to.
+func WrongAccountNote(uid string) string {
+	return fmt.Sprintf("This login belongs to another Facebook account (UID %s)", uid)
+}
+
+// Notes of the saved pauses.
+const (
+	noteFailPause   = "Paused after 10 failed jobs in a row"
+	noteBadReqPause = "like4likes rejected the request — will retry in 30 min"
+)
 
 // halt ends the run in a problem state.
 func (r *Runner) halt(a *acctRun, h *runHandle, state, note string) next {
@@ -145,6 +159,11 @@ func deadLoginState(login fb.LoginKind, note string) string {
 // cap, one fetch, and the task if there is one.
 func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) next {
 	now := r.d.Now()
+	// A pause (also one saved before the app restarted) holds the account:
+	// no login check, no fetch.
+	if p := r.pausedNow(lp.acc.UID, now); !p.Until.IsZero() {
+		return next{wait: p.Until.Sub(now), state: Paused, note: p.Note}
+	}
 	if lp.checkedAt.IsZero() || now.Sub(lp.checkedAt) >= loginEvery {
 		if n, ok := r.checkLogin(ctx, a, h, lp, now); !ok {
 			return n
@@ -171,6 +190,10 @@ func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) 
 	}
 
 	tasks, err := r.d.API.FetchTasks(ctx, lp.acc.UID, kinds, 1)
+	var ae *l4l.APIError
+	if err == nil || (errors.As(err, &ae) && ae.Code != l4l.CodeBadRequest) {
+		lp.badReqs = 0 // like4likes understood the request
+	}
 	if err == nil && len(tasks) > 0 {
 		// Even if Stop landed meanwhile: the task is ours now and is reported.
 		return r.handleTask(ctx, a, h, lp, tasks[0], kinds)
@@ -190,6 +213,9 @@ func (r *Runner) checkLogin(ctx context.Context, a *acctRun, h *runHandle, lp *l
 	switch {
 	case ctx.Err() != nil:
 		return next{stop: true}, false
+	case err == nil && id.UID != "" && id.UID != lp.acc.UID:
+		// Never fetch tasks (or earn) under an id the login does not own.
+		return r.halt(a, h, WrongAccount, WrongAccountNote(id.UID)), false
 	case err == nil:
 		lp.checkedAt, lp.netFails, lp.isPage = now, 0, id.IsPage
 		if id.Name != "" {
@@ -214,7 +240,8 @@ func (r *Runner) checkLogin(ctx context.Context, a *acctRun, h *runHandle, lp *l
 	return next{wait: retryWait, state: Waiting, note: "Login check failed, retrying"}, false
 }
 
-// countFailure adds one Failed outcome; ten in a row pause the account.
+// countFailure adds one Failed outcome; ten in a row pause the account
+// for 30 minutes (saved, so a restart keeps the pause).
 func (r *Runner) countFailure(lp *loop) (next, bool) {
 	lp.netFails = 0
 	lp.failStreak++
@@ -222,7 +249,25 @@ func (r *Runner) countFailure(lp *loop) (next, bool) {
 		return next{}, false
 	}
 	lp.failStreak = 0
-	return next{wait: failPauseFor, state: Paused, note: "Paused after 10 failed jobs in a row"}, true
+	r.pauseAccount(lp.acc.UID, r.d.Now().Add(failPauseFor), noteFailPause)
+	return next{wait: failPauseFor, state: Paused, note: noteFailPause}, true
+}
+
+// badRequest backs off after a BAD_REQUEST answer: the wait doubles with
+// each one in a row (starting at the job delay, at most 30 minutes); the
+// fifth in a row pauses the account for 30 minutes.
+func (r *Runner) badRequest(lp *loop) next {
+	lp.badReqs++
+	if lp.badReqs >= maxBadRequests {
+		lp.badReqs = 0
+		r.pauseAccount(lp.acc.UID, r.d.Now().Add(failPauseFor), noteBadReqPause)
+		return next{wait: failPauseFor, state: Paused, note: noteBadReqPause}
+	}
+	wait := r.jobDelay() << (lp.badReqs - 1)
+	if wait > failPauseFor || wait <= 0 {
+		wait = failPauseFor
+	}
+	return next{wait: wait, state: Waiting, note: "Request rejected by like4likes"}
 }
 
 // rollDay reloads today's counters when the local day changes.
@@ -316,6 +361,9 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 	}
 	// BAD_REQUEST, EXPIRED or unknown: log, drop the call, go on after a pause.
 	r.log().Warn("engine: fetch rejected", "uid", uid, "err", ae)
+	if ae.Code == l4l.CodeBadRequest {
+		return r.badRequest(lp)
+	}
 	return next{wait: r.jobDelay(), state: Waiting, note: "Request rejected by like4likes"}
 }
 

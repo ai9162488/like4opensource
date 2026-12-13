@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -966,5 +968,189 @@ func TestAutoAddRetriedAfterError(t *testing.T) {
 	}
 	if st, _ := e.status("1001"); st.State != NotAccepted {
 		t.Fatalf("state = %q", st.State)
+	}
+}
+
+func TestWrongAccountStopsBeforeFetch(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.whoami = func(string) (fb.Identity, error) { return fb.Identity{UID: "1009", Name: "Someone else"}, nil }
+	e.r.Start("1001")
+	e.waitIdle()
+	st, _ := e.status("1001")
+	if st.State != WrongAccount || !strings.Contains(st.Note, "UID 1009") {
+		t.Fatalf("status = %+v", st)
+	}
+	if n := len(e.api.fetchesFor("1001")); n != 0 {
+		t.Fatalf("%d fetches for a login of another account", n)
+	}
+	if n := len(e.api.fetchesFor("1009")); n != 0 {
+		t.Fatalf("%d fetches under the login's own id", n)
+	}
+	// RunAll leaves it until the login is changed.
+	e.r.RunAll()
+	e.waitIdle()
+	if st, _ := e.status("1001"); st.State != WrongAccount || len(e.api.fetchesFor("1001")) != 0 {
+		t.Fatalf("after RunAll: %+v", st)
+	}
+	// An identity without an id (nothing to compare) is not a mismatch.
+	e.whoami = func(string) (fb.Identity, error) { return fb.Identity{Name: "No id"}, nil }
+	e.r.Start("1001")
+	waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) == 1 })
+}
+
+// restartRunner stops e.r and builds a new runner on the same store and
+// clocks, like the app starting again.
+func (e *testEnv) restartRunner() *Runner {
+	e.t.Helper()
+	e.r.StopAll()
+	e.waitIdle()
+	r2 := NewRunner(e.r.d)
+	r2.mono = e.clock.Mono
+	e.t.Cleanup(func() {
+		r2.StopAll()
+		done := make(chan struct{})
+		go func() { r2.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			e.t.Error("second runner did not stop")
+		}
+	})
+	return r2
+}
+
+func TestKindBlockSurvivesAppRestart(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result { return fb.Result{Outcome: fb.Blocked} }
+	e.script("1001", task("j1", "love", "111_222", 1))
+	e.r.Start("1001")
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+
+	r2 := e.restartRunner()
+	r2.Start("1001")
+	waitFor(t, "fetch after restart", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+	for _, k := range reactionList {
+		if contains(e.api.fetchesFor("1001")[2].kinds, k) {
+			t.Fatalf("blocked reaction %q requested after restart", k)
+		}
+	}
+	r2.StopAll()
+	e.waitIdle()
+
+	// Once the 6 hours are over, a restart drops the block (and the file entry).
+	e.clock.Advance(6*time.Hour + time.Second)
+	r3 := e.restartRunner()
+	r3.Start("1001")
+	waitFor(t, "fetch after the block ended", func() bool { return len(e.api.fetchesFor("1001")) == 4 })
+	if f := e.api.fetchesFor("1001")[3].kinds; !contains(f, "love") {
+		t.Fatalf("reactions still blocked after 6h: %v", f)
+	}
+	r3.saveHolds()
+	if h, _ := e.store.LoadHolds(); len(h.Blocks) != 0 {
+		t.Fatalf("ended block still saved: %+v", h.Blocks)
+	}
+}
+
+func TestPauseSurvivesAppRestart(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result { return fb.Result{Outcome: fb.Failed} }
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		if n >= 10 {
+			return nil, nil // block
+		}
+		return []l4l.Task{{JobID: fmt.Sprintf("j%d", n), Kind: "follow", ObjectID: "1"}}, nil
+	}
+	// Hold the account inside its 30-minute pause, then "close the app".
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		if d == 30*time.Minute {
+			<-ctx.Done()
+		}
+	}
+	e.r.Start("1001")
+	waitFor(t, "the pause", func() bool { st, _ := e.status("1001"); return st.State == Paused })
+	pausedAt := e.sleeper.forUID("1001")
+	until := pausedAt[len(pausedAt)-1].start.Add(30 * time.Minute)
+	e.r.StopAll()
+	e.waitIdle()
+	e.sleeper.hook = nil
+
+	e.clock.Advance(10 * time.Minute) // the app was closed for 10 minutes
+	r2 := e.restartRunner()
+	var mu sync.Mutex
+	var during []AccountStatus
+	e.sleeper.hook = func(_ context.Context, uid string, _ time.Duration) {
+		for _, s := range r2.Snapshot() {
+			if s.UID == uid {
+				mu.Lock()
+				during = append(during, s)
+				mu.Unlock()
+			}
+		}
+	}
+	before := len(e.api.fetchesFor("1001"))
+	slept := len(e.sleeper.forUID("1001"))
+	r2.Start("1001")
+	waitFor(t, "fetch after the pause", func() bool { return len(e.api.fetchesFor("1001")) > before })
+	first := e.sleeper.forUID("1001")[slept]
+	if !first.start.Add(first.d).Equal(until) {
+		t.Fatalf("after restart slept %v from %v, want the pause to end at %v", first.d, first.start, until)
+	}
+	mu.Lock()
+	st := append([]AccountStatus(nil), during...)
+	mu.Unlock()
+	if len(st) == 0 || st[0].State != Paused || st[0].Note != noteFailPause || !st[0].WaitUntil.Equal(until) {
+		t.Fatalf("status while paused after restart = %+v", st)
+	}
+}
+
+func TestBadRequestBacksOffThenPauses(t *testing.T) {
+	cases := []struct {
+		name  string
+		delay int
+		want  []time.Duration
+	}{
+		{"doubles", 1, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 30 * time.Minute}},
+		{"capped", 600, []time.Duration{10 * time.Minute, 20 * time.Minute, 30 * time.Minute, 30 * time.Minute, 30 * time.Minute}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t, acct("1001", fb.LoginToken))
+			e.setSettings(func(s *vault.Settings) { s.DelayMinSec, s.DelayMaxSec = c.delay, c.delay })
+			during := e.captureStatus()
+			e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+				if n >= 6 {
+					return nil, nil // block
+				}
+				return nil, &l4l.APIError{Code: l4l.CodeBadRequest}
+			}
+			e.r.Start("1001")
+			waitFor(t, "6 fetches", func() bool { return len(e.api.fetchesFor("1001")) >= 6 })
+			if got := durations(e.sleeper.forUID("1001"))[:5]; !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("waits = %v, want %v", got, c.want)
+			}
+			st := during()[4]
+			if st.State != Paused || st.Note != noteBadReqPause {
+				t.Fatalf("status after 5 BAD_REQUEST = %+v", st)
+			}
+			if h, _ := e.store.LoadHolds(); h.Pauses["1001"].Note != noteBadReqPause {
+				t.Fatalf("pause not saved: %+v", h)
+			}
+		})
+	}
+}
+
+func TestBadRequestStreakResetsOnGoodFetch(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.setSettings(func(s *vault.Settings) { s.DelayMinSec, s.DelayMaxSec = 1, 1 })
+	e.script("1001",
+		apiErr(l4l.CodeBadRequest), apiErr(l4l.CodeBadRequest), apiErr(l4l.CodeBadRequest),
+		apiErr(l4l.CodeEmpty),
+		apiErr(l4l.CodeBadRequest),
+	)
+	e.r.Start("1001")
+	waitFor(t, "6 fetches", func() bool { return len(e.api.fetchesFor("1001")) >= 6 })
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 20 * time.Second, time.Second}
+	if got := durations(e.sleeper.forUID("1001"))[:5]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("waits = %v, want %v", got, want)
 	}
 }

@@ -16,8 +16,11 @@ const (
 	CookieExpired = "Cookie expired"
 	Checkpoint    = "Checkpoint"
 	ProxyFailed   = "Proxy failed"
-	Paused        = "Paused"
-	Off           = "Off"
+	// WrongAccount: the login works but belongs to another Facebook account
+	// than the one saved, so no task is fetched for it.
+	WrongAccount = "Wrong account"
+	Paused       = "Paused"
+	Off          = "Off"
 )
 
 // AccountStatus is the live state of one account.

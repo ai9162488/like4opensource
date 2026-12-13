@@ -149,6 +149,21 @@ func TestExclusionsAndExtra(t *testing.T) {
 	}
 }
 
+func TestGitFileOfWorktreeSkipped(t *testing.T) {
+	dir := t.TempDir()
+	bad := []byte("gitdir: D:/x/" + fx("trusted", "tool") + "/.git/worktrees/a\n")
+	write(t, dir, ".git", bad)
+	write(t, dir, "sub/module/.git", bad)
+	if h := scan(t, dir); len(h) != 0 {
+		t.Fatalf(".git files must not be scanned: %v", h)
+	}
+	// A file merely ending in .git is still scanned.
+	write(t, dir, "notes.git", bad)
+	if h := scan(t, dir); len(h) != 1 {
+		t.Fatalf("want 1 hit in notes.git, got %v", h)
+	}
+}
+
 func TestFileNamesAreScanned(t *testing.T) {
 	dir := t.TempDir()
 	write(t, dir, "sub/"+fx("Follow", "ByToken")+".go", []byte("package x\n"))

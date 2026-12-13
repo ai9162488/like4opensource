@@ -290,7 +290,8 @@ func skipRel(rel string) bool {
 	return rel == "frontend/dist" || rel == "build/bin"
 }
 
-// Scan walks root (skipping .git, node_modules, frontend/dist, build/bin) and
+// Scan walks root (skipping .git folders and files, node_modules,
+// frontend/dist, build/bin) and
 // also scans every extra file or directory without exclusions. words holds
 // HashWord keys, names holds HashName keys.
 func Scan(root string, words, names map[string]bool, extra ...string) ([]Hit, error) {
@@ -313,6 +314,11 @@ func Scan(root string, words, names map[string]bool, extra ...string) ([]Hit, er
 			return nil
 		}
 		if !d.Type().IsRegular() {
+			return nil
+		}
+		// In a worktree or submodule .git is a file pointing at the real git
+		// folder (a local path): it is never part of the repository.
+		if d.Name() == ".git" {
 			return nil
 		}
 		return m.scanFile(p, rel, emit)

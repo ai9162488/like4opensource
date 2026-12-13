@@ -98,8 +98,9 @@ func (w wailsUI) OpenFile(title, filterName, pattern string) (string, error) {
 	})
 }
 
-// whoAmIFunc checks one login through one proxy.
-type whoAmIFunc func(ctx context.Context, kind fb.LoginKind, secret, ua string, proxy netx.ProxySpec) (fb.Identity, error)
+// whoAmIFunc checks one login through one proxy. cookie is the session
+// cookie sent along with a token ("" for none; unused for cookie logins).
+type whoAmIFunc func(ctx context.Context, kind fb.LoginKind, secret, cookie, ua string, proxy netx.ProxySpec) (fb.Identity, error)
 
 // appDeps are the app's collaborators; nil fields get the real ones.
 type appDeps struct {

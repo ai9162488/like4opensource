@@ -240,13 +240,20 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 var errBadProxy = errors.New("engine: invalid proxy")
 
 // NewWorker builds the real Facebook worker for an account: its own proxy
-// (direct when empty) and its fixed user agent.
+// (direct when empty), its fixed user agent and, for a token login, the
+// session cookie the token came from.
 func NewWorker(acc vault.Account) Worker {
 	p, err := netx.ParseProxy(acc.Proxy)
 	if err != nil {
 		return badProxyWorker{}
 	}
-	return fb.NewSession(acc.Login, acc.Secret, acc.UA, netx.NewClient(p, 30*time.Second))
+	return fb.NewSession(acc.Login, acc.Secret, acc.UA, netx.NewClient(p, 30*time.Second)).WithCookie(acc.Cookie)
+}
+
+// SameLogin reports whether two saved copies of an account log in the same
+// way (same login kind, secret and session cookie).
+func SameLogin(a, b vault.Account) bool {
+	return a.Login == b.Login && a.Secret == b.Secret && a.Cookie == b.Cookie
 }
 
 // badProxyWorker stands in for a session whose proxy failed to parse.
@@ -321,7 +328,7 @@ func (r *Runner) RunAll() {
 		case loginDead(acc.State) || acc.State == WrongAccount:
 			a.acc = acc
 			a.status.State, a.status.Note = acc.State, acc.StateNote
-		case (loginDead(a.status.State) || a.status.State == WrongAccount) && a.acc.Secret == acc.Secret:
+		case (loginDead(a.status.State) || a.status.State == WrongAccount) && SameLogin(a.acc, acc):
 			// Dead (or someone else's) in this session and not updated since: leave it.
 		default:
 			r.startLocked(a, acc)

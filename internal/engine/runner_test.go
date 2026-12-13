@@ -1210,3 +1210,50 @@ func TestHoldsCappedOnLoadAndClockBack(t *testing.T) {
 		t.Fatalf("block after clock back ends %v, want at most %v", fu, back.Add(kindBlockFor))
 	}
 }
+
+// The real worker of a token account carries the account's session cookie
+// (session-bound tokens need it); a cookie account keeps its own cookie.
+func TestNewWorkerCarriesCookie(t *testing.T) {
+	const cookie = "c_user=100012345; xs=38%3Ak"
+	w := NewWorker(vault.Account{UID: "100012345", Login: fb.LoginToken, Secret: "EAAGtok", Cookie: cookie, UA: "ua"})
+	s, ok := w.(*fb.Session)
+	if !ok || s.Token != "EAAGtok" || s.Cookie != cookie || s.UserAgent != "ua" {
+		t.Fatalf("token worker %#v", w)
+	}
+	w = NewWorker(vault.Account{UID: "100012345", Login: fb.LoginToken, Secret: "EAAGtok"})
+	if s := w.(*fb.Session); s.Cookie != "" {
+		t.Fatalf("token worker without a cookie got %q", s.Cookie)
+	}
+	w = NewWorker(vault.Account{UID: "100012345", Login: fb.LoginCookie, Secret: cookie})
+	if s := w.(*fb.Session); s.Cookie != cookie || s.Token != "" {
+		t.Fatalf("cookie worker %#v", s)
+	}
+	if _, ok := NewWorker(vault.Account{Login: fb.LoginToken, Secret: "EAAGtok", Cookie: cookie, Proxy: "bad proxy"}).(badProxyWorker); !ok {
+		t.Fatal("bad proxy not refused")
+	}
+}
+
+// A dead token stays stopped on RunAll until its login changes; adding the
+// session cookie it needs counts as a change.
+func TestRunAllRestartsDeadTokenOnceCookieAdded(t *testing.T) {
+	acc := acct("1001", fb.LoginToken)
+	e := newEnv(t, acc)
+	e.whoami = func(string) (fb.Identity, error) { return fb.Identity{}, fmt.Errorf("%w (1)", fb.ErrLoginDead) }
+	e.r.Start("1001")
+	e.waitIdle()
+	if st, _ := e.status("1001"); st.State != TokenExpired {
+		t.Fatalf("state = %q", st.State)
+	}
+	e.r.RunAll()
+	e.waitIdle()
+	if st, _ := e.status("1001"); st.State != TokenExpired {
+		t.Fatalf("RunAll restarted an unchanged dead login: %q", st.State)
+	}
+	e.whoami = func(string) (fb.Identity, error) { return fb.Identity{UID: "1001", Name: "Name 1001"}, nil }
+	acc.Cookie = "c_user=1001; xs=1%3Aa"
+	if err := e.store.SaveAccounts([]vault.Account{acc}); err != nil {
+		t.Fatal(err)
+	}
+	e.r.RunAll()
+	waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) >= 1 })
+}

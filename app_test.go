@@ -206,12 +206,18 @@ type whoami struct {
 	ids   map[string]fb.Identity
 	errs  map[string]error
 	calls []string // secret@proxy
+	// cookies: secret -> the session cookie sent with its last check.
+	cookies map[string]string
 }
 
-func (w *whoami) fn(_ context.Context, _ fb.LoginKind, secret, _ string, p netx.ProxySpec) (fb.Identity, error) {
+func (w *whoami) fn(_ context.Context, _ fb.LoginKind, secret, cookie, _ string, p netx.ProxySpec) (fb.Identity, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls = append(w.calls, secret+"@"+p.String())
+	if w.cookies == nil {
+		w.cookies = map[string]string{}
+	}
+	w.cookies[secret] = cookie
 	if err, ok := w.errs[secret]; ok {
 		return fb.Identity{}, err
 	}

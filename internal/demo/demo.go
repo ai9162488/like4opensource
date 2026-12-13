@@ -455,7 +455,7 @@ func (d *Demo) identity(secret string, proxy netx.ProxySpec) (fb.Identity, error
 // demo does not know reads as a made-up account (pastedIdentity), except
 // when a seeded account is being fixed: then any pasted login works and
 // keeps that account's id.
-func (d *Demo) WhoAmI(ctx context.Context, kind fb.LoginKind, secret, ua string, proxy netx.ProxySpec) (fb.Identity, error) {
+func (d *Demo) WhoAmI(ctx context.Context, kind fb.LoginKind, secret, cookie, ua string, proxy netx.ProxySpec) (fb.Identity, error) {
 	if err := d.pause(ctx, 300*time.Millisecond, 900*time.Millisecond); err != nil {
 		return fb.Identity{}, err
 	}

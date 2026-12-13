@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net"
 	"strings"
@@ -105,5 +106,106 @@ func TestRecheckWrongAccount(t *testing.T) {
 	// A cookie whose c_user is another account is refused before any check.
 	if err := h.app.UpdateSecret("1001", "c_user=1009999; xs=1%3Aab"); err == nil {
 		t.Error("cookie of another account accepted")
+	}
+}
+
+// A token pasted with its browser cookie (uid|password|cookie|token|) keeps
+// the cookie: the login check sends it, it is saved with the account, the
+// account's worker uses it, and it is never shown.
+func TestTokenKeepsSessionCookie(t *testing.T) {
+	h := newHarness(t)
+	const uid = "100090000000001"
+	cookie := "c_user=" + uid + "; xs=38%3Asecretxs; datr=abcdef"
+	h.who.ids[tok(1)] = fb.Identity{UID: uid, Name: "Ana"}
+	sum, err := h.app.AddImported(uid+"|pw|"+cookie+"|"+tok(1)+"|", "auto", nil, proxyModeLine, "")
+	if err != nil || sum.Added != 1 {
+		t.Fatalf("AddImported = %+v, %v", sum, err)
+	}
+	if got := h.who.cookies[tok(1)]; got != cookie {
+		t.Errorf("login check sent cookie %q", got)
+	}
+	acc := h.accounts(t)[uid]
+	if acc.Login != fb.LoginToken || acc.Secret != tok(1) || acc.Cookie != cookie {
+		t.Fatalf("saved %+v", acc)
+	}
+	if s, ok := engine.NewWorker(acc).(*fb.Session); !ok || s.Cookie != cookie || s.Token != tok(1) {
+		t.Fatalf("worker %#v", engine.NewWorker(acc))
+	}
+	b, err := json.Marshal(h.app.State())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "secretxs") || strings.Contains(string(b), tok(1)) {
+		t.Errorf("state shows the login: %s", b)
+	}
+
+	// A cookie login stores its cookie once (in Secret).
+	ck := "c_user=100090000000002; xs=2%3Ab"
+	h.who.ids[ck] = fb.Identity{UID: "100090000000002", Name: "Ben"}
+	if _, err := h.app.AddImported(ck, "auto", nil, proxyModeLine, ""); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)["100090000000002"]; a.Login != fb.LoginCookie || a.Secret != ck || a.Cookie != "" {
+		t.Errorf("cookie account %+v", a)
+	}
+}
+
+// UpdateSecret: a token pasted with a cookie stores both; a bare token keeps
+// the old cookie only when it is the account's own; a cookie login drops the
+// session cookie.
+func TestUpdateSecretCookie(t *testing.T) {
+	h := newHarness(t)
+	const uid = "100090000000001"
+	own := "c_user=" + uid + "; xs=1%3Aold"
+	other := "c_user=100090000000777; xs=1%3Aother"
+	for i := 1; i <= 5; i++ {
+		h.who.ids[tok(i)] = fb.Identity{UID: uid, Name: "Ana"}
+	}
+
+	h.save(t, vault.Account{UID: uid, Name: "Ana", Login: fb.LoginToken, Secret: tok(1), Cookie: own, Enabled: true, State: engine.TokenExpired})
+	if err := h.app.UpdateSecret(uid, tok(2)); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)[uid]; a.Secret != tok(2) || a.Cookie != own || a.State != "" {
+		t.Errorf("bare token, own cookie: %+v", a)
+	}
+	if got := h.who.cookies[tok(2)]; got != own {
+		t.Errorf("check of a bare token sent cookie %q", got)
+	}
+
+	h.save(t, vault.Account{UID: uid, Name: "Ana", Login: fb.LoginToken, Secret: tok(1), Cookie: other, Enabled: true})
+	if err := h.app.UpdateSecret(uid, tok(3)); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)[uid]; a.Secret != tok(3) || a.Cookie != "" {
+		t.Errorf("bare token, foreign cookie kept: %+v", a)
+	}
+	if got := h.who.cookies[tok(3)]; got != "" {
+		t.Errorf("foreign cookie sent: %q", got)
+	}
+
+	fresh := "c_user=" + uid + "; xs=1%3Afresh"
+	if err := h.app.UpdateSecret(uid, fresh+"|"+tok(4)); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)[uid]; a.Login != fb.LoginToken || a.Secret != tok(4) || a.Cookie != fresh {
+		t.Errorf("token with cookie: %+v", a)
+	}
+
+	// An old cookie login's cookie is its own: a bare token keeps it.
+	h.save(t, vault.Account{UID: uid, Name: "Ana", Login: fb.LoginCookie, Secret: own, Enabled: true})
+	if err := h.app.UpdateSecret(uid, tok(5)); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)[uid]; a.Login != fb.LoginToken || a.Secret != tok(5) || a.Cookie != own {
+		t.Errorf("cookie login to token: %+v", a)
+	}
+
+	h.who.ids[fresh] = fb.Identity{UID: uid, Name: "Ana"}
+	if err := h.app.UpdateSecret(uid, fresh); err != nil {
+		t.Fatal(err)
+	}
+	if a := h.accounts(t)[uid]; a.Login != fb.LoginCookie || a.Secret != fresh || a.Cookie != "" {
+		t.Errorf("cookie paste: %+v", a)
 	}
 }

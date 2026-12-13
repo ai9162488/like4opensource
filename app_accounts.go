@@ -235,9 +235,19 @@ func existing(accs []vault.Account) (uids, secrets map[string]bool) {
 	return uids, secrets
 }
 
-// lookupLine reads the account behind a line, cached per (login, proxy).
+// lineCookie is the session cookie stored with a line's token ("" for
+// cookie logins, which hold their cookie in Secret).
+func lineCookie(l intake.Line) string {
+	if l.Login == fb.LoginToken {
+		return l.Cookie
+	}
+	return ""
+}
+
+// lookupLine reads the account behind a line, cached per (login, cookie,
+// proxy).
 func (a *App) lookupLine(l intake.Line, proxy string) (fb.Identity, error) {
-	key := string(l.Login) + "\x00" + l.Secret + "\x00" + proxy
+	key := string(l.Login) + "\x00" + l.Secret + "\x00" + lineCookie(l) + "\x00" + proxy
 	return a.lookups.get(key, func() (fb.Identity, error) {
 		p, err := netx.ParseProxy(proxy)
 		if err != nil {
@@ -245,13 +255,13 @@ func (a *App) lookupLine(l intake.Line, proxy string) (fb.Identity, error) {
 		}
 		ctx, cancel := context.WithTimeout(a.base, lookupTimeout)
 		defer cancel()
-		return a.d.WhoAmI(ctx, l.Login, l.Secret, netx.PickBrowserUA(nil), p)
+		return a.d.WhoAmI(ctx, l.Login, l.Secret, lineCookie(l), netx.PickBrowserUA(nil), p)
 	})
 }
 
 // facebookWhoAmI is the real login check.
-func facebookWhoAmI(ctx context.Context, kind fb.LoginKind, secret, ua string, p netx.ProxySpec) (fb.Identity, error) {
-	return fb.NewSession(kind, secret, ua, netx.NewClient(p, lookupTimeout)).WhoAmI(ctx)
+func facebookWhoAmI(ctx context.Context, kind fb.LoginKind, secret, cookie, ua string, p netx.ProxySpec) (fb.Identity, error) {
+	return fb.NewSession(kind, secret, ua, netx.NewClient(p, lookupTimeout)).WithCookie(cookie).WhoAmI(ctx)
 }
 
 var errBadProxy = errors.New("invalid proxy")
@@ -380,7 +390,7 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 		}
 		state, note := it.outcome()
 		acc := vault.Account{
-			UID: uid, Name: it.id.Name, Login: it.line.Login, Secret: it.line.Secret,
+			UID: uid, Name: it.id.Name, Login: it.line.Login, Secret: it.line.Secret, Cookie: lineCookie(it.line),
 			Proxy: it.proxy, UA: netx.PickBrowserUA(nil), IsPage: it.id.IsPage, Enabled: true,
 			State: state, StateNote: note, AddedAt: now,
 		}
@@ -600,7 +610,9 @@ func (a *App) SetProxy(uids []string, mode, list string) error {
 }
 
 // UpdateSecret replaces an account's token or cookie (checked with Facebook
-// first), clears an expired-login state and starts the account.
+// first), clears an expired-login state and starts the account. A pasted
+// token keeps the cookie pasted with it; a bare token keeps the account's
+// old cookie only when that cookie is the account's own (c_user).
 func (a *App) UpdateSecret(uid, secret string) error {
 	var line intake.Line
 	for _, l := range intake.Parse(secret, intake.FormatAuto, nil) {
@@ -630,12 +642,16 @@ func (a *App) UpdateSecret(uid, secret string) error {
 	if !ok {
 		return errors.New("Account not found.")
 	}
+	cookie := lineCookie(line)
+	if line.Login == fb.LoginToken && cookie == "" {
+		cookie = keptCookie(acc)
+	}
 	p, perr := netx.ParseProxy(acc.Proxy)
 	var id fb.Identity
 	err := errBadProxy
 	if perr == nil {
 		ctx, cancel := context.WithTimeout(a.base, lookupTimeout)
-		id, err = a.d.WhoAmI(ctx, line.Login, line.Secret, acc.UA, p)
+		id, err = a.d.WhoAmI(ctx, line.Login, line.Secret, cookie, acc.UA, p)
 		cancel()
 	}
 	switch {
@@ -665,7 +681,7 @@ func (a *App) UpdateSecret(uid, secret string) error {
 		}
 	}
 	cur := &accs[i]
-	cur.Login, cur.Secret = line.Login, line.Secret
+	cur.Login, cur.Secret, cur.Cookie = line.Login, line.Secret, cookie
 	state, _ := a.savedStateLocked(*cur)
 	var fixed []string
 	if loginDeadState(state) || (err == nil && (state == engine.ProxyFailed || state == engine.WrongAccount)) {
@@ -691,6 +707,20 @@ func (a *App) UpdateSecret(uid, secret string) error {
 	}
 	a.statusTh.kick()
 	return nil
+}
+
+// keptCookie is the cookie of a saved account that a new bare token may
+// keep: its session cookie (or, for a cookie login, its cookie) when that
+// cookie's c_user is the account itself; "" otherwise.
+func keptCookie(acc vault.Account) string {
+	c := acc.Cookie
+	if acc.Login == fb.LoginCookie {
+		c = acc.Secret
+	}
+	if c != "" && fb.CookieUID(c) == acc.UID {
+		return c
+	}
+	return ""
 }
 
 // SetAccountKinds sets the job types of the given accounts (empty = use the
@@ -815,7 +845,7 @@ func (a *App) recheck(uids []string, start bool) {
 				r.err = errBadProxy
 			} else {
 				ctx, cancel := context.WithTimeout(a.base, lookupTimeout)
-				r.id, r.err = a.d.WhoAmI(ctx, acc.Login, acc.Secret, acc.UA, p)
+				r.id, r.err = a.d.WhoAmI(ctx, acc.Login, acc.Secret, acc.Cookie, acc.UA, p)
 				cancel()
 			}
 			results[i] = r
@@ -841,7 +871,7 @@ func (a *App) recheck(uids []string, start bool) {
 			continue // removed meanwhile
 		}
 		acc := &accs[i]
-		if acc.Secret != r.acc.Secret || acc.Proxy != r.acc.Proxy {
+		if !engine.SameLogin(*acc, r.acc) || acc.Proxy != r.acc.Proxy {
 			continue // edited meanwhile; that edit wins
 		}
 		state, _ := a.savedStateLocked(*acc)

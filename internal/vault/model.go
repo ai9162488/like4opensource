@@ -37,6 +37,7 @@ type Account struct {
 	Name      string       `json:"name"`
 	Login     fb.LoginKind `json:"login"`
 	Secret    string       `json:"secret"`
+	Cookie    string       `json:"cookie"` // token logins: the session cookie the token came from; never shown or logged
 	Proxy     string       `json:"proxy"`
 	UA        string       `json:"ua"`
 	IsPage    bool         `json:"isPage"`

@@ -74,6 +74,19 @@ func NewSession(kind LoginKind, secret, ua string, hc *http.Client) *Session {
 	return s
 }
 
+// WithCookie attaches the browser cookie a token was taken from (token
+// logins only; a cookie login already holds its cookie). Session-bound
+// tokens are refused by Graph without it. It returns s.
+func (s *Session) WithCookie(cookie string) *Session {
+	if s.Kind == LoginToken {
+		s.Cookie = strings.TrimSpace(cookie)
+	}
+	return s
+}
+
+// CookieUID returns the numeric c_user value of a cookie string, or "".
+func CookieUID(cookie string) string { return cookieUID(cookie) }
+
 var reDigitsOnly = regexp.MustCompile(`^\d+$`)
 
 // cookieUID returns the numeric c_user value of a cookie string, or "".
@@ -105,7 +118,8 @@ type reply struct {
 
 // send performs one request with the session's identity attached:
 // User-Agent always, "Authorization: OAuth <token>" for token logins (keeps
-// the token out of URLs and logs), Cookie for cookie logins. A non-nil form
+// the token out of URLs and logs), Cookie for cookie logins and for token
+// logins that carry their session cookie (see WithCookie). A non-nil form
 // is sent url-encoded. Transport errors are returned unchanged so
 // netx.IsNetFailure can classify them.
 func (s *Session) send(ctx context.Context, method, rawURL string, form url.Values, extra http.Header) (reply, error) {
@@ -132,6 +146,11 @@ func (s *Session) send(ctx context.Context, method, rawURL string, form url.Valu
 	case LoginToken:
 		if s.Token != "" {
 			req.Header.Set("Authorization", "OAuth "+s.Token)
+		}
+		// Session-bound tokens (EAAG/EAAB from a browser session) are refused
+		// without the cookie they came from; send it when the account has one.
+		if s.Cookie != "" {
+			req.Header.Set("Cookie", s.Cookie)
 		}
 	case LoginCookie:
 		if s.Cookie != "" {

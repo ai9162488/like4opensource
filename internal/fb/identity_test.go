@@ -509,3 +509,50 @@ func TestWhoAmIClearsAutomationNotice(t *testing.T) {
 		t.Fatalf("got %+v, %v", id, err)
 	}
 }
+
+// A token taken from a browser session is refused by Graph without that
+// session's cookie: a token session with a cookie sends both, on the login
+// check and on actions. Without one it sends no Cookie header.
+func TestTokenSessionSendsCookie(t *testing.T) {
+	const cookie = "c_user=100012345; xs=38%3Ak"
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/me" {
+			w.Write([]byte(`{"id":"100012345","name":"Ana Lee","metadata":{"type":"user"}}`))
+			return
+		}
+		w.Write([]byte(`{"success":true}`))
+	})
+	s := newTestSession(LoginToken, "EAAGtok", f.hosts()).WithCookie(" " + cookie + " ")
+	if s.Cookie != cookie || s.Token != "EAAGtok" {
+		t.Fatalf("session %q %q", s.Token, s.Cookie)
+	}
+	if _, err := s.WhoAmI(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	s.Perform(context.Background(), "like", "100012345_1", "")
+	reqs := f.requests()
+	if len(reqs) < 2 {
+		t.Fatalf("requests %d", len(reqs))
+	}
+	for _, r := range reqs {
+		if r.Header.Get("Authorization") != "OAuth EAAGtok" || r.Header.Get("Cookie") != cookie {
+			t.Errorf("%s %s: auth %q cookie %q", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("Cookie"))
+		}
+	}
+
+	bare := newTestSession(LoginToken, "EAAGtok", f.hosts())
+	if _, err := bare.WhoAmI(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if last := f.requests()[len(f.requests())-1]; last.Header.Get("Cookie") != "" {
+		t.Errorf("token session without a cookie sent %q", last.Header.Get("Cookie"))
+	}
+	// A cookie login keeps its own cookie.
+	ck := NewSession(LoginCookie, cookie, testUA, nil).WithCookie("c_user=1; xs=2")
+	if ck.Cookie != cookie {
+		t.Errorf("cookie login cookie replaced: %q", ck.Cookie)
+	}
+	if CookieUID(cookie) != "100012345" || CookieUID("xs=1") != "" {
+		t.Error("CookieUID")
+	}
+}

@@ -141,27 +141,27 @@ func TestPastedLoginsGetStableAccounts(t *testing.T) {
 	d := New()
 	ctx := context.Background()
 	tok := "EAAG" + strings.Repeat("x", 30)
-	a, err := d.WhoAmI(ctx, fb.LoginToken, tok, "Mozilla/5.0 Chrome", netx.ProxySpec{})
-	b, _ := d.WhoAmI(ctx, fb.LoginToken, tok, "Mozilla/5.0 Edge", netx.ProxySpec{})
+	a, err := d.WhoAmI(ctx, fb.LoginToken, tok, "", "Mozilla/5.0 Chrome", netx.ProxySpec{})
+	b, _ := d.WhoAmI(ctx, fb.LoginToken, tok, "", "Mozilla/5.0 Edge", netx.ProxySpec{})
 	if err != nil || a != b || a.Name == "" || len(a.UID) != 15 || !strings.HasPrefix(a.UID, "1000") {
 		t.Errorf("pasted token = %+v / %+v, %v", a, b, err)
 	}
-	if c, _ := d.WhoAmI(ctx, fb.LoginToken, tok+"y", "x", netx.ProxySpec{}); c.UID == a.UID {
+	if c, _ := d.WhoAmI(ctx, fb.LoginToken, tok+"y", "", "x", netx.ProxySpec{}); c.UID == a.UID {
 		t.Errorf("two tokens share id %s", c.UID)
 	}
-	ck, _ := d.WhoAmI(ctx, fb.LoginCookie, "c_user=61553208874419;xs=38%3Ak", "x", netx.ProxySpec{})
+	ck, _ := d.WhoAmI(ctx, fb.LoginCookie, "c_user=61553208874419;xs=38%3Ak", "", "x", netx.ProxySpec{})
 	if ck.UID != "61553208874419" || ck.Name == "" {
 		t.Errorf("pasted cookie = %+v", ck)
 	}
 	// Fixing a seeded account: any pasted login works and keeps its id.
-	if f, err := d.WhoAmI(ctx, fb.LoginToken, tok, seedUA, netx.ProxySpec{}); err != nil || f.UID != "" {
+	if f, err := d.WhoAmI(ctx, fb.LoginToken, tok, "", seedUA, netx.ProxySpec{}); err != nil || f.UID != "" {
 		t.Errorf("fix of a seeded account = %+v, %v", f, err)
 	}
 	// Seeded logins still answer as seeded (and expired ones are refused).
-	if s, _ := d.WhoAmI(ctx, fb.LoginToken, secretOf(0, seeds[0]), "x", netx.ProxySpec{}); s.UID != seeds[0].uid {
+	if s, _ := d.WhoAmI(ctx, fb.LoginToken, secretOf(0, seeds[0]), "", "x", netx.ProxySpec{}); s.UID != seeds[0].uid {
 		t.Errorf("seeded login = %+v", s)
 	}
-	if _, err := d.WhoAmI(ctx, fb.LoginToken, secretOf(4, seeds[4]), "x", netx.ProxySpec{}); !errors.Is(err, fb.ErrLoginDead) {
+	if _, err := d.WhoAmI(ctx, fb.LoginToken, secretOf(4, seeds[4]), "", "x", netx.ProxySpec{}); !errors.Is(err, fb.ErrLoginDead) {
 		t.Errorf("expired seeded login: %v", err)
 	}
 }

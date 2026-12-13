@@ -970,7 +970,9 @@ func TestResolveStoryIDNeverSendsTokenToWWW(t *testing.T) {
 	}
 	var cookieLookups int
 	for _, r := range f.requests() {
-		if r.URL.Path == "/222" && r.Header.Get("Cookie") == s.Cookie {
+		// www lookups (no OAuth header); the Graph request also carries the
+		// session cookie, as every token request with a cookie does.
+		if r.URL.Path == "/222" && r.Header.Get("Authorization") == "" && r.Header.Get("Cookie") == s.Cookie {
 			cookieLookups++
 		}
 	}

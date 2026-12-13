@@ -1,0 +1,599 @@
+// Package engine runs the Facebook accounts: one loop per account fetches a
+// like4likes task, performs it on Facebook, reports it and waits, following
+// the like4likes wait rules. At most Settings().Parallel accounts work at once;
+// the others queue in round-robin order.
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/rand"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"like4likes-tool/internal/fb"
+	"like4likes-tool/internal/feed"
+	"like4likes-tool/internal/l4l"
+	"like4likes-tool/internal/netx"
+	"like4likes-tool/internal/vault"
+)
+
+// TaskAPI is the part of the like4likes client the engine uses.
+type TaskAPI interface {
+	FetchTasks(ctx context.Context, account string, kinds []string, limit int) ([]l4l.Task, error)
+	ReportTask(ctx context.Context, jobID string, success, dead bool) error
+	AddAccounts(ctx context.Context, uids []string) (l4l.AddResult, error)
+}
+
+// Worker does the Facebook side for one account. One Worker is built per
+// account run and reused for the whole run (it keeps per-login state).
+type Worker interface {
+	WhoAmI(ctx context.Context) (fb.Identity, error)
+	Perform(ctx context.Context, kind, objectID, text string) fb.Result
+}
+
+// Deps are the engine's collaborators. Nil Now / Sleep / Rand / NewWorker /
+// Sink get working defaults.
+type Deps struct {
+	API       TaskAPI
+	NewWorker func(vault.Account) Worker
+	Settings  func() vault.Settings
+	Store     *vault.Store
+	Sink      feed.Sink
+	Now       func() time.Time
+	Sleep     func(ctx context.Context, d time.Duration) error
+	Rand      *rand.Rand
+}
+
+// Timing rules (spec §4–§6).
+const (
+	loginEvery     = 30 * time.Minute
+	reportDeadline = 10 * time.Minute
+	performGrace   = 20 * time.Second
+	reportTimeout  = 20 * time.Second
+	kindBlockFor   = 6 * time.Hour
+	failPauseFor   = 30 * time.Minute
+	noKindsWait    = 60 * time.Second
+	retryWait      = 30 * time.Second
+	invalidWait    = 30 * time.Second
+	maxNetFails    = 3
+	maxFailStreak  = 10
+	maxParallel    = 50
+	claimKeep      = 30 * time.Minute
+	claimPruneAt   = 4096
+)
+
+// Runner owns every account loop.
+type Runner struct {
+	d     Deps
+	pool  *slotPool
+	mono  func() time.Duration // monotonic elapsed time (report deadline)
+	grace time.Duration        // how long a Perform may run on after Stop
+
+	mu         sync.Mutex
+	accts      map[string]*acctRun
+	order      []string
+	draining   map[string]chan struct{} // removed accounts whose loop is still finishing
+	blockCode  string                   // DENIED / ACCOUNT_LOCKED: everything stopped
+	pauseUntil time.Time                // BUSY: nobody fetches before this
+	claimed    map[string]time.Duration // job id -> mono time it was taken
+	autoAdded  map[string]bool          // uids already sent to accounts/add after ACCOUNT_INVALID
+	listeners  []func()
+
+	wg      sync.WaitGroup
+	randMu  sync.Mutex
+	pending atomic.Bool
+	cbMu    sync.Mutex
+}
+
+// acctRun is the runner's record of one account. Fields are guarded by Runner.mu.
+type acctRun struct {
+	acc    vault.Account
+	status AccountStatus
+	run    *runHandle // nil when no loop is alive
+}
+
+// runHandle is one loop of an account.
+type runHandle struct {
+	uid      string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	stopping bool
+}
+
+type ctxKey struct{}
+
+// accountUID returns the account a context belongs to ("" outside a loop).
+// Deps.Sleep and TaskAPI fakes use it to tell accounts apart.
+func accountUID(ctx context.Context) string {
+	s, _ := ctx.Value(ctxKey{}).(string)
+	return s
+}
+
+// NewRunner builds a runner; nothing runs until RunAll or Start.
+func NewRunner(d Deps) *Runner {
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.Sleep == nil {
+		d.Sleep = sleepCtx
+	}
+	if d.Rand == nil {
+		d.Rand = rand.New(rand.NewSource(time.Now().UnixNano()))
+	}
+	if d.NewWorker == nil {
+		d.NewWorker = NewWorker
+	}
+	if d.Settings == nil {
+		d.Settings = vault.DefaultSettings
+	}
+	start := time.Now()
+	r := &Runner{
+		d:         d,
+		mono:      func() time.Duration { return time.Since(start) },
+		grace:     performGrace,
+		accts:     map[string]*acctRun{},
+		draining:  map[string]chan struct{}{},
+		claimed:   map[string]time.Duration{},
+		autoAdded: map[string]bool{},
+	}
+	r.pool = &slotPool{limit: r.parallel}
+	return r
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// errBadProxy marks an account whose proxy string cannot be used.
+var errBadProxy = errors.New("engine: invalid proxy")
+
+// NewWorker builds the real Facebook worker for an account: its own proxy
+// (direct when empty) and its fixed user agent.
+func NewWorker(acc vault.Account) Worker {
+	p, err := netx.ParseProxy(acc.Proxy)
+	if err != nil {
+		return badProxyWorker{}
+	}
+	return fb.NewSession(acc.Login, acc.Secret, acc.UA, netx.NewClient(p, 30*time.Second))
+}
+
+// badProxyWorker stands in for a session whose proxy failed to parse.
+type badProxyWorker struct{}
+
+func (badProxyWorker) WhoAmI(context.Context) (fb.Identity, error) { return fb.Identity{}, errBadProxy }
+
+func (badProxyWorker) Perform(context.Context, string, string, string) fb.Result {
+	return fb.Result{Outcome: fb.NetFail, Note: "invalid proxy"}
+}
+
+func (r *Runner) log() *slog.Logger {
+	if r.d.Store != nil {
+		if l := r.d.Store.Logger(); l != nil {
+			return l
+		}
+	}
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func (r *Runner) parallel() int {
+	n := r.d.Settings().Parallel
+	if n < 1 {
+		return 1
+	}
+	if n > maxParallel {
+		return maxParallel
+	}
+	return n
+}
+
+func (r *Runner) loadAccounts() []vault.Account {
+	if r.d.Store == nil {
+		return nil
+	}
+	accs, err := r.d.Store.LoadAccounts()
+	if err != nil {
+		r.log().Warn("engine: load accounts", "err", err)
+	}
+	return accs
+}
+
+// today returns the current day's stats (zero values when unavailable).
+func (r *Runner) today() vault.DayStats {
+	if r.d.Store == nil {
+		return vault.DayStats{}
+	}
+	ds, err := r.d.Store.DayStats(dayKey(r.d.Now()))
+	if err != nil {
+		r.log().Warn("engine: read day stats", "err", err)
+	}
+	return ds
+}
+
+func dayKey(t time.Time) string { return t.Format("2006-01-02") }
+
+// RunAll clears a global block and starts every enabled account whose login
+// is not known to be dead. Accounts beyond Settings().Parallel queue.
+func (r *Runner) RunAll() {
+	accs := r.loadAccounts()
+	ds := r.today()
+	r.mu.Lock()
+	r.blockCode = ""
+	for _, acc := range accs {
+		a := r.ensureLocked(acc, ds)
+		running := a.run != nil && !a.run.stopping
+		switch {
+		case running:
+		case !acc.Enabled || acc.State == Off:
+			a.acc = acc
+			a.status.State, a.status.Note = Off, ""
+		case loginDead(acc.State):
+			a.acc = acc
+			a.status.State, a.status.Note = acc.State, acc.StateNote
+		case loginDead(a.status.State) && a.acc.Secret == acc.Secret:
+			// Dead in this session and not updated since: leave it.
+		default:
+			r.startLocked(a, acc)
+		}
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+// Start runs the given accounts (whether or not RunAll is on). Unknown uids
+// are ignored; accounts already running are left alone.
+func (r *Runner) Start(uids ...string) {
+	byUID := map[string]vault.Account{}
+	for _, acc := range r.loadAccounts() {
+		byUID[acc.UID] = acc
+	}
+	ds := r.today()
+	r.mu.Lock()
+	r.blockCode = ""
+	for _, uid := range uids {
+		acc, ok := byUID[uid]
+		if !ok {
+			continue
+		}
+		r.startLocked(r.ensureLocked(acc, ds), acc)
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+// Stop ends the given accounts' loops: waits and fetches stop at once, a job
+// being performed finishes (at most 20 s) and is reported first.
+func (r *Runner) Stop(uids ...string) {
+	r.mu.Lock()
+	for _, uid := range uids {
+		if a, ok := r.accts[uid]; ok {
+			stopLocked(a)
+		}
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+// StopAll stops every account loop.
+func (r *Runner) StopAll() {
+	r.mu.Lock()
+	for _, a := range r.accts {
+		stopLocked(a)
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+// Remove stops the accounts and forgets them.
+func (r *Runner) Remove(uids ...string) {
+	r.mu.Lock()
+	for _, uid := range uids {
+		a, ok := r.accts[uid]
+		if !ok {
+			continue
+		}
+		if a.run != nil {
+			stopLocked(a)
+			r.draining[uid] = a.run.done
+		}
+		delete(r.accts, uid)
+		for i, u := range r.order {
+			if u == uid {
+				r.order = append(r.order[:i:i], r.order[i+1:]...)
+				break
+			}
+		}
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+// Wait blocks until every account loop has exited. Call it after StopAll
+// (e.g. on app exit); never from an OnChange callback.
+func (r *Runner) Wait() { r.wg.Wait() }
+
+// Snapshot returns the status of every known account, in the order they
+// were first seen. Safe to call at any time.
+func (r *Runner) Snapshot() []AccountStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]AccountStatus, 0, len(r.order))
+	for _, uid := range r.order {
+		out = append(out, r.accts[uid].status)
+	}
+	return out
+}
+
+// OnChange registers a callback run after state changes. Calls are
+// coalesced, serialised and made from a separate goroutine.
+func (r *Runner) OnChange(f func()) {
+	if f == nil {
+		return
+	}
+	r.mu.Lock()
+	r.listeners = append(r.listeners, f)
+	r.mu.Unlock()
+}
+
+// GlobalBlock reports a condition affecting every account: DENIED or
+// ACCOUNT_LOCKED (until is zero: stopped until the user acts), or BUSY with
+// the time the pause ends. ("", zero) when none.
+func (r *Runner) GlobalBlock() (code string, until time.Time) {
+	now := r.d.Now()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.blockCode != "" {
+		return r.blockCode, time.Time{}
+	}
+	if r.pauseUntil.After(now) {
+		return l4l.CodeBusy, r.pauseUntil
+	}
+	return "", time.Time{}
+}
+
+func (r *Runner) changed() {
+	if !r.pending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		r.cbMu.Lock()
+		defer r.cbMu.Unlock()
+		r.pending.Store(false)
+		r.mu.Lock()
+		ls := append([]func(){}, r.listeners...)
+		r.mu.Unlock()
+		for _, f := range ls {
+			f()
+		}
+	}()
+}
+
+func (r *Runner) ensureLocked(acc vault.Account, ds vault.DayStats) *acctRun {
+	if a, ok := r.accts[acc.UID]; ok {
+		return a
+	}
+	a := &acctRun{acc: acc, status: AccountStatus{
+		UID: acc.UID, State: Ready,
+		EarnedToday: ds.ByUID[acc.UID], JobsToday: ds.JobsByUID[acc.UID],
+	}}
+	r.accts[acc.UID] = a
+	r.order = append(r.order, acc.UID)
+	return a
+}
+
+// startLocked launches a loop unless one is already running. A loop that is
+// still finishing (stopped or removed) is waited for first, so one account
+// never has two loops working at once.
+func (r *Runner) startLocked(a *acctRun, acc vault.Account) {
+	if a.run != nil && !a.run.stopping {
+		return
+	}
+	var prev chan struct{}
+	if a.run != nil {
+		prev = a.run.done
+	} else if d, ok := r.draining[acc.UID]; ok {
+		prev = d
+	}
+	ctx, cancel := context.WithCancel(context.WithValue(context.Background(), ctxKey{}, acc.UID))
+	h := &runHandle{uid: acc.UID, cancel: cancel, done: make(chan struct{})}
+	a.run = h
+	a.acc = acc
+	a.status = AccountStatus{UID: acc.UID, State: Ready, Note: "Queued",
+		EarnedToday: a.status.EarnedToday, JobsToday: a.status.JobsToday}
+	r.wg.Add(1)
+	go r.runAccount(ctx, a, h, acc, prev)
+}
+
+func stopLocked(a *acctRun) {
+	if a.run != nil && !a.run.stopping {
+		a.run.stopping = true
+		a.run.cancel()
+	}
+}
+
+// claim marks a job id as taken; false when it was taken before (or empty).
+// The account that claims a job is the only one that may report it.
+func (r *Runner) claim(jobID string) bool {
+	if jobID == "" {
+		return false
+	}
+	now := r.mono()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.claimed[jobID]; ok {
+		return false
+	}
+	if len(r.claimed) >= claimPruneAt {
+		for id, at := range r.claimed {
+			if now-at > claimKeep {
+				delete(r.claimed, id)
+			}
+		}
+	}
+	r.claimed[jobID] = now
+	return true
+}
+
+// markAutoAdded returns true the first time it is called for a uid.
+func (r *Runner) markAutoAdded(uid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.autoAdded[uid] {
+		return false
+	}
+	r.autoAdded[uid] = true
+	return true
+}
+
+func (r *Runner) pauseAll(until time.Time) {
+	r.mu.Lock()
+	if until.After(r.pauseUntil) {
+		r.pauseUntil = until
+	}
+	r.mu.Unlock()
+	r.changed()
+}
+
+func (r *Runner) pausedUntil() time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pauseUntil
+}
+
+// blockAll records a DENIED / ACCOUNT_LOCKED answer and stops everything.
+func (r *Runner) blockAll(code string) {
+	r.log().Warn("engine: like4likes refused the token, stopping all accounts", "code", code)
+	r.mu.Lock()
+	r.blockCode = code
+	r.mu.Unlock()
+	r.StopAll()
+}
+
+// jobDelay is a random pause in [DelayMinSec, DelayMaxSec].
+func (r *Runner) jobDelay() time.Duration {
+	s := r.d.Settings()
+	lo, hi := s.DelayMinSec, s.DelayMaxSec
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		hi = lo
+	}
+	span := int64(hi-lo) * 1000
+	r.randMu.Lock()
+	ms := int64(lo)*1000 + r.d.Rand.Int63n(span+1)
+	r.randMu.Unlock()
+	if ms <= 0 {
+		ms = 1000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// slotPool hands out at most limit() work slots in strict FIFO order, so
+// accounts that release and re-acquire go to the back of the queue.
+type slotPool struct {
+	limit   func() int
+	mu      sync.Mutex
+	inUse   int
+	waiters []chan struct{}
+}
+
+// tryAcquire takes a slot only if one is free and nobody is queued.
+func (p *slotPool) tryAcquire() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.waiters) == 0 && p.inUse < p.limit() {
+		p.inUse++
+		return true
+	}
+	return false
+}
+
+func (p *slotPool) acquire(ctx context.Context) error {
+	if p.tryAcquire() {
+		return nil
+	}
+	w := make(chan struct{})
+	p.mu.Lock()
+	p.waiters = append(p.waiters, w)
+	p.grantLocked() // the limit may have grown
+	p.mu.Unlock()
+	select {
+	case <-w:
+		return nil
+	case <-ctx.Done():
+		p.mu.Lock()
+		select {
+		case <-w: // granted while cancelling: hand it on
+			p.inUse--
+		default:
+			for i, x := range p.waiters {
+				if x == w {
+					p.waiters = append(p.waiters[:i:i], p.waiters[i+1:]...)
+					break
+				}
+			}
+		}
+		p.grantLocked()
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+func (p *slotPool) release() {
+	p.mu.Lock()
+	p.inUse--
+	p.grantLocked()
+	p.mu.Unlock()
+}
+
+func (p *slotPool) grantLocked() {
+	for len(p.waiters) > 0 && p.inUse < p.limit() {
+		w := p.waiters[0]
+		p.waiters = p.waiters[1:]
+		p.inUse++
+		close(w)
+	}
+}
+
+// update changes an account's status, but only while h is still its loop.
+// It emits a feed event when the account enters a wait or problem state.
+func (r *Runner) update(a *acctRun, h *runHandle, f func(s *AccountStatus)) {
+	r.mu.Lock()
+	if a.run != h {
+		r.mu.Unlock()
+		return
+	}
+	old := a.status
+	f(&a.status)
+	nw := a.status
+	name := a.acc.Name
+	r.mu.Unlock()
+	r.changed()
+	if nw.State == old.State && (nw.Note == old.Note || nw.State != Waiting) {
+		return
+	}
+	if nw.State == Running || nw.State == Ready || r.d.Sink == nil {
+		return
+	}
+	typ := feed.TypeState
+	if nw.State == Waiting || nw.State == PendingReview || nw.State == Paused {
+		typ = feed.TypeWait
+	}
+	note := nw.State
+	if nw.Note != "" {
+		note = fmt.Sprintf("%s: %s", nw.State, nw.Note)
+	}
+	r.d.Sink.Emit(feed.Event{At: r.d.Now(), UID: nw.UID, Name: name, Note: note, Type: typ})
+}

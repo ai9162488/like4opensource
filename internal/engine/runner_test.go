@@ -1,0 +1,763 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"like4likes-tool/internal/fb"
+	"like4likes-tool/internal/feed"
+	"like4likes-tool/internal/l4l"
+	"like4likes-tool/internal/vault"
+)
+
+func netErr() error {
+	return &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+}
+
+func durations(recs []sleepRec) []time.Duration {
+	out := make([]time.Duration, len(recs))
+	for i, r := range recs {
+		out[i] = r.d
+	}
+	return out
+}
+
+func TestEmptyWaits20s(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeEmpty, "avatar_missing", "name_not_english"))
+	e.r.Start("1001")
+
+	waitFor(t, "EMPTY wait", func() bool { return len(e.sleeper.forUID("1001")) >= 1 })
+	recs := e.sleeper.forUID("1001")
+	if recs[0].d != 20*time.Second {
+		t.Fatalf("sleep = %v, want 20s", recs[0].d)
+	}
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+	st, _ := e.status("1001")
+	if st.State != Waiting || st.Note != "Add a profile picture; Use an English name" {
+		t.Fatalf("status = %q / %q", st.State, st.Note)
+	}
+	if !st.WaitUntil.Equal(recs[0].start.Add(20 * time.Second)) {
+		t.Fatalf("WaitUntil = %v, want %v", st.WaitUntil, recs[0].start.Add(20*time.Second))
+	}
+}
+
+func TestEmptyNotes(t *testing.T) {
+	cases := []struct {
+		reasons []string
+		want    string
+	}{
+		{nil, "No jobs right now"},
+		{[]string{"mystery"}, "No jobs right now"},
+		{[]string{"following_list_hidden", "mystery"}, "Make your following list public"},
+		{[]string{"account_under_review"}, "Under review"},
+		{[]string{"account_die"}, "Facebook account is not usable"},
+		{[]string{"no_suitable_jobs", "no_suitable_jobs"}, "No suitable jobs right now"},
+	}
+	for _, c := range cases {
+		if got := emptyNote(c.reasons); got != c.want {
+			t.Errorf("emptyNote(%v) = %q, want %q", c.reasons, got, c.want)
+		}
+	}
+}
+
+func TestWaitUsesRetryAfter(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001",
+		func([]string) ([]l4l.Task, error) {
+			return nil, &l4l.APIError{Code: l4l.CodeWait, HTTP: 429, RetryAfter: 45 * time.Second}
+		},
+		apiErr(l4l.CodeWait),
+	)
+	e.r.Start("1001")
+	waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+	got := durations(e.sleeper.forUID("1001"))
+	if len(got) != 2 || got[0] != 45*time.Second || got[1] != 30*time.Second {
+		t.Fatalf("sleeps = %v, want [45s 30s]", got)
+	}
+	if st, _ := e.status("1001"); st.State != Waiting {
+		t.Fatalf("state = %q, want Waiting", st.State)
+	}
+}
+
+func TestUnderReviewSetsPending(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeWait, l4l.ReasonUnderReview))
+	e.r.Start("1001")
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+	st, _ := e.status("1001")
+	if st.State != PendingReview {
+		t.Fatalf("state = %q, want %q", st.State, PendingReview)
+	}
+	if got := durations(e.sleeper.forUID("1001")); len(got) != 1 || got[0] != 30*time.Second {
+		t.Fatalf("sleeps = %v, want [30s]", got)
+	}
+}
+
+func TestBusyPausesEveryone60s(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+	e.script("A", apiErr(l4l.CodeBusy))
+	e.script("B", apiErr(l4l.CodeEmpty))
+	held := make(chan struct{})
+	var once sync.Once
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		if uid == "A" && d == 60*time.Second {
+			once.Do(func() { close(held) })
+			<-ctx.Done() // keep A asleep (and the clock still) until the test ends
+		}
+	}
+	e.r.Start("A")
+	select {
+	case <-held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("A never paused for BUSY")
+	}
+	busyAt := e.api.fetchesFor("A")[0].at
+	code, until := e.r.GlobalBlock()
+	if code != l4l.CodeBusy || !until.Equal(busyAt.Add(60*time.Second)) {
+		t.Fatalf("GlobalBlock = %q %v, want BUSY %v", code, until, busyAt.Add(60*time.Second))
+	}
+
+	e.r.Start("B")
+	waitFor(t, "B fetch", func() bool { return len(e.api.fetchesFor("B")) >= 1 })
+	b := e.sleeper.forUID("B")
+	if len(b) == 0 || b[0].d != 60*time.Second {
+		t.Fatalf("B sleeps = %v, want first 60s", durations(b))
+	}
+	if at := e.api.fetchesFor("B")[0].at; at.Before(until) {
+		t.Fatalf("B fetched at %v, before the pause ended at %v", at, until)
+	}
+}
+
+func TestDeniedStopsAll(t *testing.T) {
+	for _, code := range []string{l4l.CodeDenied, l4l.CodeAccountLocked} {
+		t.Run(code, func(t *testing.T) {
+			e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+			e.script("A", apiErr(code, l4l.ReasonUnderReview))
+			// B's first fetch blocks until it is cancelled.
+			e.r.Start("B")
+			waitFor(t, "B fetching", func() bool { return len(e.api.fetchesFor("B")) == 1 })
+			e.r.Start("A")
+			waitFor(t, "global block", func() bool { c, _ := e.r.GlobalBlock(); return c == code })
+			e.waitIdle() // every loop exits on its own
+			if n := len(e.api.fetchesFor("B")); n != 1 {
+				t.Fatalf("B fetched %d times, want 1", n)
+			}
+			for _, s := range e.r.Snapshot() {
+				if s.State == Running {
+					t.Fatalf("%s still Running", s.UID)
+				}
+			}
+			if c, until := e.r.GlobalBlock(); c != code || !until.IsZero() {
+				t.Fatalf("GlobalBlock = %q %v", c, until)
+			}
+			// RunAll clears the block.
+			e.script("A")
+			e.script("B")
+			e.r.RunAll()
+			if c, _ := e.r.GlobalBlock(); c != "" {
+				t.Fatalf("block not cleared by RunAll: %q", c)
+			}
+		})
+	}
+}
+
+func TestInvalidAutoAddsOnceThenStops(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeAccountInvalid), apiErr(l4l.CodeAccountInvalid), apiErr(l4l.CodeAccountInvalid))
+	var seen []string
+	var mu sync.Mutex
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		st, _ := e.status(uid)
+		mu.Lock()
+		seen = append(seen, st.State)
+		mu.Unlock()
+	}
+	e.r.Start("1001")
+	e.waitIdle()
+	if adds := e.api.addList(); len(adds) != 1 || len(adds[0]) != 1 || adds[0][0] != "1001" {
+		t.Fatalf("AddAccounts calls = %v, want one [1001]", adds)
+	}
+	mu.Lock()
+	if len(seen) == 0 || seen[0] != PendingReview {
+		t.Fatalf("states while waiting = %v, want PendingReview first", seen)
+	}
+	mu.Unlock()
+	st, _ := e.status("1001")
+	if st.State != NotAccepted {
+		t.Fatalf("state = %q, want %q", st.State, NotAccepted)
+	}
+	if n := len(e.api.fetchesFor("1001")); n != 2 {
+		t.Fatalf("fetches = %d, want 2", n)
+	}
+
+	// A manual restart must not auto-add again.
+	e.r.Start("1001")
+	e.waitIdle()
+	if adds := e.api.addList(); len(adds) != 1 {
+		t.Fatalf("AddAccounts called again: %v", adds)
+	}
+	if st, _ := e.status("1001"); st.State != NotAccepted {
+		t.Fatalf("state after restart = %q", st.State)
+	}
+}
+
+func TestReportsOnceSuccessAndDead(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001",
+		task("j1", "like", "111_222", 2.5),
+		task("j2", "follow", "333", 1),
+		task("j1", "like", "111_222", 2.5), // handed out again: never redone or re-reported
+	)
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		if obj == "333" {
+			return fb.Result{Outcome: fb.TargetGone, Note: "gone"}
+		}
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.r.Start("1001")
+	waitFor(t, "fourth fetch", func() bool { return len(e.api.fetchesFor("1001")) == 4 })
+	e.r.StopAll()
+	e.waitIdle()
+
+	want := []reportCall{{"j1", true, false}, {"j2", false, true}}
+	got := e.api.reportList()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("reports = %v, want %v", got, want)
+	}
+	if n := len(e.performList()); n != 2 {
+		t.Fatalf("performs = %d, want 2", n)
+	}
+	day := testStart.Format("2006-01-02")
+	ds, err := e.store.DayStats(day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(ds.ByUID["1001"]-0.0025) > 1e-9 || ds.JobsByUID["1001"] != 1 || ds.Failed != 1 {
+		t.Fatalf("stats = %+v", ds)
+	}
+	st, _ := e.status("1001")
+	if math.Abs(st.EarnedToday-0.0025) > 1e-9 || st.JobsToday != 1 {
+		t.Fatalf("status today = %v / %d", st.EarnedToday, st.JobsToday)
+	}
+	var done int
+	for _, ev := range e.ring.ForUID("1001", 50) {
+		if ev.Type == feed.TypeDone {
+			done++
+			if math.Abs(ev.Amount-0.0025) > 1e-9 || ev.Kind != "like" {
+				t.Fatalf("done event = %+v", ev)
+			}
+		}
+	}
+	if done != 1 {
+		t.Fatalf("done events = %d, want 1", done)
+	}
+}
+
+func TestBlockedKindExcludedFor6h(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		return fb.Result{Outcome: fb.Blocked, Note: "temporarily restricted"}
+	}
+	e.script("1001",
+		task("j1", "love", "111_222", 1),
+		func([]string) ([]l4l.Task, error) {
+			e.clock.Advance(6*time.Hour + time.Second)
+			return nil, &l4l.APIError{Code: l4l.CodeEmpty}
+		},
+	)
+	e.r.Start("1001")
+	waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+	f := e.api.fetchesFor("1001")
+	for _, k := range reactionList {
+		if contains(f[1].kinds, k) {
+			t.Fatalf("blocked reaction %q still requested: %v", k, f[1].kinds)
+		}
+	}
+	if !contains(f[1].kinds, "follow") || !contains(f[1].kinds, "share") {
+		t.Fatalf("non-reaction kinds dropped: %v", f[1].kinds)
+	}
+	if !contains(f[2].kinds, "like") || !contains(f[2].kinds, "love") {
+		t.Fatalf("reactions not back after 6h: %v", f[2].kinds)
+	}
+	if r := e.api.reportList(); len(r) != 1 || r[0] != (reportCall{"j1", false, false}) {
+		t.Fatalf("reports = %v", r)
+	}
+}
+
+func TestProxyFailedAfterThreeNetFails(t *testing.T) {
+	t.Run("perform", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+			return fb.Result{Outcome: fb.NetFail, Note: "proxy"}
+		}
+		e.script("1001", task("j1", "follow", "1", 1), task("j2", "follow", "2", 1),
+			task("j3", "follow", "3", 1), task("j4", "follow", "4", 1))
+		e.r.Start("1001")
+		e.waitIdle()
+		if st, _ := e.status("1001"); st.State != ProxyFailed {
+			t.Fatalf("state = %q, want %q", st.State, ProxyFailed)
+		}
+		if n := len(e.api.fetchesFor("1001")); n != 3 {
+			t.Fatalf("fetches = %d, want 3", n)
+		}
+		if r := e.api.reportList(); len(r) != 3 {
+			t.Fatalf("reports = %v, want 3 failures", r)
+		}
+	})
+	t.Run("login check", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.whoami = func(uid string) (fb.Identity, error) { return fb.Identity{}, netErr() }
+		e.r.Start("1001")
+		e.waitIdle()
+		if st, _ := e.status("1001"); st.State != ProxyFailed {
+			t.Fatalf("state = %q, want %q", st.State, ProxyFailed)
+		}
+		if n := len(e.api.fetchesFor("1001")); n != 0 {
+			t.Fatalf("fetched %d times with a dead proxy", n)
+		}
+	})
+	t.Run("streak resets", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+			if obj == "ok" {
+				return fb.Result{Outcome: fb.Done}
+			}
+			return fb.Result{Outcome: fb.NetFail}
+		}
+		e.script("1001", task("j1", "follow", "x", 1), task("j2", "follow", "x", 1),
+			task("j3", "follow", "ok", 1), task("j4", "follow", "x", 1), task("j5", "follow", "x", 1))
+		e.r.Start("1001")
+		waitFor(t, "sixth fetch", func() bool { return len(e.api.fetchesFor("1001")) == 6 })
+		if st, _ := e.status("1001"); st.State == ProxyFailed {
+			t.Fatal("non-consecutive NetFails stopped the account")
+		}
+	})
+}
+
+func TestLoginDeadStates(t *testing.T) {
+	cases := []struct {
+		name  string
+		login fb.LoginKind
+		err   error
+		want  string
+	}{
+		{"token", fb.LoginToken, fmt.Errorf("%w (190)", fb.ErrLoginDead), TokenExpired},
+		{"cookie", fb.LoginCookie, fb.ErrLoginDead, CookieExpired},
+		{"checkpoint", fb.LoginCookie, fmt.Errorf("%w (Checkpoint required)", fb.ErrLoginDead), Checkpoint},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t, acct("1001", c.login))
+			e.whoami = func(string) (fb.Identity, error) { return fb.Identity{}, c.err }
+			e.r.Start("1001")
+			e.waitIdle()
+			if st, _ := e.status("1001"); st.State != c.want {
+				t.Fatalf("state = %q, want %q", st.State, c.want)
+			}
+		})
+	}
+	t.Run("perform", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.perform = func(context.Context, string, string, string) fb.Result {
+			return fb.Result{Outcome: fb.LoginDead, Note: "checkpoint"}
+		}
+		e.script("1001", task("j1", "follow", "1", 1))
+		e.r.Start("1001")
+		e.waitIdle()
+		if st, _ := e.status("1001"); st.State != Checkpoint {
+			t.Fatalf("state = %q", st.State)
+		}
+		if r := e.api.reportList(); len(r) != 1 || r[0].success {
+			t.Fatalf("reports = %v", r)
+		}
+		// RunAll skips accounts whose login is dead.
+		e.r.RunAll()
+		e.waitIdle()
+		if n := len(e.api.fetchesFor("1001")); n != 1 {
+			t.Fatalf("RunAll restarted a dead login (%d fetches)", n)
+		}
+	})
+}
+
+func TestFailedTenTimesPauses30Min(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result { return fb.Result{Outcome: fb.Outcome(99)} }
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		if n >= 10 {
+			return nil, nil // block
+		}
+		return []l4l.Task{{JobID: fmt.Sprintf("j%d", n), Kind: "follow", ObjectID: "1"}}, nil
+	}
+	e.r.Start("1001")
+	waitFor(t, "11th fetch", func() bool { return len(e.api.fetchesFor("1001")) == 11 })
+	recs := e.sleeper.forUID("1001")
+	if last := recs[len(recs)-1]; last.d != 30*time.Minute {
+		t.Fatalf("last sleep = %v, want 30m", last.d)
+	}
+	if st, _ := e.status("1001"); st.State != Paused {
+		t.Fatalf("state = %q, want %q", st.State, Paused)
+	}
+}
+
+func TestStaleTaskNotReported(t *testing.T) {
+	cases := []struct {
+		name string
+		jump func(c *fakeClock)
+	}{
+		{"elapsed", func(c *fakeClock) { c.AdvanceMono(11 * time.Minute) }},
+		// Wall clock set back while 11 real minutes pass: still too late.
+		{"clock set back", func(c *fakeClock) {
+			c.mu.Lock()
+			c.wall = c.wall.Add(-time.Hour)
+			c.mono += 11 * time.Minute
+			c.mu.Unlock()
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t, acct("1001", fb.LoginToken))
+			e.perform = func(context.Context, string, string, string) fb.Result {
+				c.jump(e.clock)
+				return fb.Result{Outcome: fb.Done}
+			}
+			e.script("1001", task("j1", "follow", "1", 3))
+			e.r.Start("1001")
+			waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+			if r := e.api.reportList(); len(r) != 0 {
+				t.Fatalf("stale task reported: %v", r)
+			}
+			var skipped bool
+			for _, ev := range e.ring.ForUID("1001", 10) {
+				skipped = skipped || ev.Type == feed.TypeSkipped
+			}
+			if !skipped {
+				t.Fatal("no skipped event")
+			}
+			ds, _ := e.store.DayStats(testStart.Format("2006-01-02"))
+			if ds.Skipped != 1 || ds.Total != 0 {
+				t.Fatalf("stats = %+v", ds)
+			}
+		})
+	}
+	t.Run("wall jump forward only", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.perform = func(context.Context, string, string, string) fb.Result {
+			e.clock.mu.Lock()
+			e.clock.wall = e.clock.wall.Add(time.Hour) // clock correction, not elapsed time
+			e.clock.mu.Unlock()
+			return fb.Result{Outcome: fb.Done}
+		}
+		e.script("1001", task("j1", "follow", "1", 3))
+		e.r.Start("1001")
+		waitFor(t, "report", func() bool { return len(e.api.reportList()) == 1 })
+	})
+}
+
+func TestStopFinishesInFlightThenReports(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var ctxErr atomic.Value
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		close(started)
+		<-release
+		ctxErr.Store(fmt.Sprint(ctx.Err()))
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.script("1001", task("j1", "follow", "1", 1), task("j2", "follow", "2", 1))
+	e.r.Start("1001")
+	<-started
+	e.r.Stop("1001")
+	time.Sleep(20 * time.Millisecond)
+	if r := e.api.reportList(); len(r) != 0 {
+		t.Fatalf("reported before the job finished: %v", r)
+	}
+	close(release)
+	e.waitIdle()
+	if got := ctxErr.Load(); got != "<nil>" {
+		t.Fatalf("perform context was cancelled by Stop: %v", got)
+	}
+	if r := e.api.reportList(); len(r) != 1 || r[0] != (reportCall{"j1", true, false}) {
+		t.Fatalf("reports = %v", r)
+	}
+	if n := len(e.api.fetchesFor("1001")); n != 1 {
+		t.Fatalf("fetched %d times after Stop", n)
+	}
+	if st, _ := e.status("1001"); st.State != Ready {
+		t.Fatalf("state = %q, want Ready", st.State)
+	}
+}
+
+func TestStopGraceCancelsSlowPerform(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.r.grace = 30 * time.Millisecond
+	started := make(chan struct{})
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		close(started)
+		<-ctx.Done()
+		return fb.Result{Outcome: fb.NetFail, Note: "cancelled"}
+	}
+	e.script("1001", task("j1", "follow", "1", 1))
+	e.r.Start("1001")
+	<-started
+	e.r.Stop("1001")
+	e.waitIdle()
+	if r := e.api.reportList(); len(r) != 1 || r[0] != (reportCall{"j1", false, false}) {
+		t.Fatalf("reports = %v", r)
+	}
+}
+
+func TestRemoveWhileRunningNoPanic(t *testing.T) {
+	uids := []string{"1", "2", "3", "4", "5"}
+	var accs []vault.Account
+	for _, u := range uids {
+		accs = append(accs, acct(u, fb.LoginToken))
+	}
+	e := newEnv(t, accs...)
+	var seq atomic.Int64
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		// Every third task reuses an id another account may also get.
+		id := fmt.Sprintf("j%d", seq.Add(1))
+		if n%3 == 0 {
+			id = "shared"
+		}
+		return []l4l.Task{{JobID: id, Kind: "follow", ObjectID: "1", Reward: 1}}, nil
+	}
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		time.Sleep(200 * time.Microsecond)
+		return fb.Result{Outcome: fb.Done}
+	}
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = e.r.Snapshot()
+				_, _ = e.r.GlobalBlock()
+			}
+		}
+	}()
+	e.r.OnChange(func() { _ = e.r.Snapshot() })
+	e.r.RunAll()
+	waitFor(t, "work", func() bool { return len(e.api.reportList()) > 20 })
+	e.r.Remove("1", "2")
+	e.r.Stop("3")
+	e.r.Start("3")
+	e.r.Remove("3")
+	e.r.Start("1")
+	e.r.Remove("1", "1", "missing")
+	time.Sleep(10 * time.Millisecond)
+	e.r.StopAll()
+	e.waitIdle()
+	close(stop)
+	wg.Wait()
+
+	seen := map[string]int{}
+	for _, r := range e.api.reportList() {
+		seen[r.job]++
+		if seen[r.job] > 1 {
+			t.Fatalf("job %s reported twice", r.job)
+		}
+	}
+	for _, s := range e.r.Snapshot() {
+		if s.UID == "1" || s.UID == "2" || s.UID == "3" {
+			t.Fatalf("removed account %s still listed", s.UID)
+		}
+	}
+}
+
+func TestParallelLimit(t *testing.T) {
+	var accs []vault.Account
+	for i := 1; i <= 5; i++ {
+		accs = append(accs, acct(fmt.Sprint(i), fb.LoginToken))
+	}
+	e := newEnv(t, accs...)
+	e.setSettings(func(s *vault.Settings) { s.Parallel = 2 })
+	var seq atomic.Int64
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		return []l4l.Task{{JobID: fmt.Sprintf("j%d", seq.Add(1)), Kind: "follow", ObjectID: "1"}}, nil
+	}
+	var cur, peak atomic.Int32
+	perUID := sync.Map{}
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		n := cur.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(time.Millisecond)
+		cur.Add(-1)
+		v, _ := perUID.LoadOrStore(uid, new(atomic.Int32))
+		v.(*atomic.Int32).Add(1)
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.r.RunAll()
+	waitFor(t, "every account works", func() bool {
+		for i := 1; i <= 5; i++ {
+			v, ok := perUID.Load(fmt.Sprint(i))
+			if !ok || v.(*atomic.Int32).Load() < 3 {
+				return false
+			}
+		}
+		return true
+	})
+	e.r.StopAll()
+	e.waitIdle()
+	if p := peak.Load(); p > 2 {
+		t.Fatalf("peak concurrent performs = %d, want <= 2", p)
+	}
+	var running int
+	for _, s := range e.r.Snapshot() {
+		if s.State == Running {
+			running++
+		}
+	}
+	if running != 0 {
+		t.Fatalf("%d accounts still Running after StopAll", running)
+	}
+}
+
+func TestDailyCapWaitsUntilMidnight(t *testing.T) {
+	late := time.Date(2026, 12, 13, 23, 0, 0, 0, time.Local)
+	midnight := time.Date(2026, 12, 14, 0, 0, 0, 0, time.Local)
+	t.Run("cap", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.clock.wall = late
+		e.setSettings(func(s *vault.Settings) { s.DailyCap = 1 })
+		e.script("1001", task("j1", "follow", "1", 1), task("j2", "follow", "2", 1))
+		e.r.Start("1001")
+		waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+		f := e.api.fetchesFor("1001")
+		if !f[0].at.Before(midnight) || f[1].at.Before(midnight) {
+			t.Fatalf("fetch times %v, %v; want the second at/after midnight", f[0].at, f[1].at)
+		}
+		var hit bool
+		for _, r := range e.sleeper.forUID("1001") {
+			hit = hit || r.start.Add(r.d).Equal(midnight)
+		}
+		if !hit {
+			t.Fatalf("no sleep ending at midnight: %v", e.sleeper.forUID("1001"))
+		}
+		if r := e.api.reportList(); len(r) != 2 {
+			t.Fatalf("reports = %v", r)
+		}
+		for _, day := range []string{"2026-12-13", "2026-12-14"} { // j2 counted on the new day
+			if ds, _ := e.store.DayStats(day); ds.JobsByUID["1001"] != 1 {
+				t.Fatalf("%s jobs = %d, want 1", day, ds.JobsByUID["1001"])
+			}
+		}
+	})
+	t.Run("account override unlimited", func(t *testing.T) {
+		a := acct("1001", fb.LoginToken)
+		zero := 0
+		a.DailyCap = &zero
+		e := newEnv(t, a)
+		e.clock.wall = late
+		e.setSettings(func(s *vault.Settings) { s.DailyCap = 1 })
+		e.script("1001", task("j1", "follow", "1", 1), task("j2", "follow", "2", 1))
+		e.r.Start("1001")
+		waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+		if f := e.api.fetchesFor("1001"); !f[2].at.Before(midnight) {
+			t.Fatalf("waited although the account has no cap: %v", f[2].at)
+		}
+	})
+}
+
+func TestKindsIntersectSupports(t *testing.T) {
+	t.Run("cookie", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginCookie))
+		e.r.Start("1001")
+		waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) == 1 })
+		k := e.api.fetchesFor("1001")[0].kinds
+		if contains(k, "commentfb") || contains(k, "share") || !contains(k, "review_page") || !contains(k, "join_group") {
+			t.Fatalf("cookie kinds = %v", k)
+		}
+	})
+	t.Run("token page", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginToken))
+		e.whoami = func(uid string) (fb.Identity, error) { return fb.Identity{UID: uid, IsPage: true}, nil }
+		e.r.Start("1001")
+		waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) == 1 })
+		k := e.api.fetchesFor("1001")[0].kinds
+		if contains(k, "commentfb") || contains(k, "review_page") || !contains(k, "share") {
+			t.Fatalf("page kinds = %v", k)
+		}
+	})
+	t.Run("account override", func(t *testing.T) {
+		a := acct("1001", fb.LoginCookie)
+		a.Kinds = []string{"commentfb", "like"}
+		e := newEnv(t, a)
+		e.setSettings(func(s *vault.Settings) { s.Kinds = []string{"like", "follow", "commentfb"} })
+		e.r.Start("1001")
+		waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) == 1 })
+		if k := e.api.fetchesFor("1001")[0].kinds; fmt.Sprint(k) != "[like]" {
+			t.Fatalf("kinds = %v, want [like]", k)
+		}
+	})
+	t.Run("nothing left", func(t *testing.T) {
+		a := acct("1001", fb.LoginCookie)
+		a.Kinds = []string{"commentfb"}
+		e := newEnv(t, a)
+		e.r.Start("1001")
+		waitFor(t, "two waits", func() bool { return len(e.sleeper.forUID("1001")) >= 2 })
+		if n := len(e.api.fetchesFor("1001")); n != 0 {
+			t.Fatalf("fetched %d times with no kinds", n)
+		}
+		if d := e.sleeper.forUID("1001")[0].d; d != 60*time.Second {
+			t.Fatalf("sleep = %v, want 60s", d)
+		}
+		st, _ := e.status("1001")
+		if st.State != Waiting || st.Note != "No job types available for this account" {
+			t.Fatalf("status = %q / %q", st.State, st.Note)
+		}
+	})
+	t.Run("unsupported task not performed", func(t *testing.T) {
+		e := newEnv(t, acct("1001", fb.LoginCookie))
+		e.script("1001", task("j1", "share", "111_222", 1))
+		e.r.Start("1001")
+		waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+		if n := len(e.performList()); n != 0 {
+			t.Fatalf("performed an unsupported kind")
+		}
+		if r := e.api.reportList(); len(r) != 1 || r[0] != (reportCall{"j1", false, false}) {
+			t.Fatalf("reports = %v", r)
+		}
+	})
+}
+
+func TestOnChangeFires(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	var n atomic.Int32
+	e.r.OnChange(func() { n.Add(1) })
+	e.script("1001", apiErr(l4l.CodeEmpty))
+	e.r.Start("1001")
+	waitFor(t, "change callbacks", func() bool { return n.Load() > 0 })
+}
+
+func TestBadRequestContinues(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeBadRequest), func([]string) ([]l4l.Task, error) { return nil, errors.New("odd") })
+	e.r.Start("1001")
+	waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+	for _, r := range e.sleeper.forUID("1001") {
+		if r.d <= 0 {
+			t.Fatalf("zero wait after an error: %v", durations(e.sleeper.forUID("1001")))
+		}
+	}
+}

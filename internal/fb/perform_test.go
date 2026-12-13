@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"like4likes-tool/internal/netx"
 )
 
 // Test tokens: the first prefix is one whose Graph replies are trusted
@@ -420,7 +424,7 @@ func TestPerformJoinGroupToken(t *testing.T) {
 			io.WriteString(w, `{"data":{"group_request_to_join":{"group":{"id":"555"}}}}`)
 			return
 		}
-		if r.URL.Path != "/555/members" || r.URL.Query().Get("member") != testActor {
+		if r.Method != http.MethodPost || r.URL.Path != "/555/members" || r.URL.Query().Get("member") != testActor {
 			t.Errorf("unexpected %s", r.URL)
 		}
 		w.WriteHeader(http.StatusBadRequest)
@@ -765,5 +769,208 @@ func TestUnsupportedKind(t *testing.T) {
 		if got != (Result{Failed, "unsupported"}) {
 			t.Fatalf("%s/%s: %+v", c.s.Kind, c.kind, got)
 		}
+	}
+}
+
+// dropAfterRead reads the request body, then closes the connection without
+// answering: Facebook may have acted, the client only sees EOF.
+func dropAfterRead(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	_, _ = io.ReadAll(r.Body)
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		t.Fatal("no hijacker")
+	}
+	conn, _, err := hj.Hijack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
+func TestPublishingNotRetriedAfterSend(t *testing.T) {
+	for _, kind := range []string{"commentfb", "share"} {
+		var calls atomic.Int32
+		f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			dropAfterRead(t, w, r)
+		})
+		s := actionSession(LoginToken, trustedTestToken, f.hosts())
+		if got := s.Perform(context.Background(), kind, "123_456", "hello"); got.Outcome != NetFail {
+			t.Fatalf("%s: %+v", kind, got)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("%s: %d requests", kind, calls.Load())
+		}
+	}
+}
+
+func TestPublishingTimeoutNotRetried(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.ReadAll(r.Body)
+		<-release
+	})
+	defer close(release)
+	s := actionSession(LoginToken, trustedTestToken, f.hosts())
+	s.HTTP = &http.Client{Timeout: 200 * time.Millisecond}
+	if got := s.Perform(context.Background(), "commentfb", "123_456", "hello"); got.Outcome != NetFail {
+		t.Fatalf("%+v", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("%d requests", calls.Load())
+	}
+}
+
+func TestPublishingRetriedWhenNothingSent(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	h := Hosts{Graph: dead.URL, GraphBeta: dead.URL, WWW: dead.URL, Mobile: dead.URL}
+	dead.Close()
+	s := actionSession(LoginToken, trustedTestToken, h)
+	ct := &countingTransport{next: http.DefaultTransport}
+	s.HTTP = &http.Client{Transport: ct, Timeout: 5 * time.Second}
+	if got := s.Perform(context.Background(), "commentfb", "123_456", "hello"); got.Outcome != NetFail {
+		t.Fatalf("%+v", got)
+	}
+	if n := ct.n.Load(); n != 3 {
+		t.Fatalf("%d attempts", n)
+	}
+}
+
+func TestFailedBeforeSend(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{&netx.ProxyError{Status: 407}, true},
+		{&url.Error{Op: "Post", URL: "x", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}, true},
+		{&net.DNSError{Err: "no such host", Name: "x"}, true},
+		{&net.OpError{Op: "read", Err: errors.New("reset")}, false},
+		{io.EOF, false},
+		{context.DeadlineExceeded, false},
+	} {
+		if got := failedBeforeSend(c.err); got != c.want {
+			t.Errorf("%v: %v", c.err, got)
+		}
+	}
+}
+
+func TestShareReduceDataIsFinal(t *testing.T) {
+	var calls atomic.Int32
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"error":{"message":"Please reduce the amount of data you're asking for, then retry your request","code":1}}`)
+	})
+	s := actionSession(LoginToken, trustedTestToken, f.hosts())
+	if got := s.Perform(context.Background(), "share", "123_456", ""); got.Outcome != Failed {
+		t.Fatalf("%+v", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("%d requests", calls.Load())
+	}
+}
+
+func TestReviewWriteDropNotRetried(t *testing.T) {
+	var writes, pages atomic.Int32
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/300011112222/about":
+			// The page load fails once before anything is written.
+			if pages.Add(1) == 1 {
+				dropAfterRead(t, w, r)
+				return
+			}
+			io.WriteString(w, `<html>"DTSGInitialData",[],{"token":"DTSG2"}</html>`)
+		case isGraphQL(r):
+			writes.Add(1)
+			dropAfterRead(t, w, r)
+		default:
+			http.Error(w, "unexpected", http.StatusTeapot)
+		}
+	})
+	s := actionSession(LoginCookie, "c_user=100088888", f.hosts())
+	if got := s.Perform(context.Background(), "review_page", "300011112222", "good"); got.Outcome != NetFail {
+		t.Fatalf("%+v", got)
+	}
+	if pages.Load() != 2 || writes.Load() != 1 {
+		t.Fatalf("pages %d writes %d", pages.Load(), writes.Load())
+	}
+}
+
+func TestAutomationNoticeDismissalProblems(t *testing.T) {
+	const notice = `{"error":{"message":"see https://www.facebook.com/help/601051028565049","code":368}}`
+	t.Run("cancelled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+			if isGraphQL(r) {
+				cancel()
+				<-r.Context().Done()
+				return
+			}
+			io.WriteString(w, notice)
+		})
+		s := actionSession(LoginToken, trustedTestToken, f.hosts())
+		if got := s.Perform(ctx, "follow", "100012345", ""); got != (Result{Failed, "cancelled"}) {
+			t.Fatalf("%+v", got)
+		}
+	})
+	t.Run("network", func(t *testing.T) {
+		f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+			if isGraphQL(r) {
+				dropAfterRead(t, w, r)
+				return
+			}
+			io.WriteString(w, notice)
+		})
+		s := actionSession(LoginToken, trustedTestToken, f.hosts())
+		if got := s.Perform(context.Background(), "follow", "100012345", ""); got.Outcome != NetFail {
+			t.Fatalf("%+v", got)
+		}
+	})
+	t.Run("cookie form token network", func(t *testing.T) {
+		f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/groups/555/about":
+				http.Redirect(w, r, "/notice/601051028565049/", http.StatusFound)
+			case "/notice/601051028565049/":
+				io.WriteString(w, "<html>notice</html>")
+			default: // form token pages
+				dropAfterRead(t, w, r)
+			}
+		})
+		s := actionSession(LoginCookie, "c_user=100088888", f.hosts())
+		if got := s.Perform(context.Background(), "join_group", "555", ""); got.Outcome != NetFail {
+			t.Fatalf("%+v", got)
+		}
+	})
+}
+
+func TestResolveStoryIDNeverSendsTokenToWWW(t *testing.T) {
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("fields") == "id,from{id}" {
+			io.WriteString(w, `{"error":{"message":"Insufficient permission to view the target","code":10}}`)
+			return
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("OAuth header sent to %s", r.URL.Path)
+		}
+		io.WriteString(w, "<html></html>")
+	})
+	s := actionSession(LoginToken, trustedTestToken, f.hosts())
+	s.Cookie = "c_user=100088888; xs=1"
+	if _, err := s.resolveStoryID(context.Background(), "222"); err == nil {
+		t.Fatal("expected no story id")
+	}
+	var cookieLookups int
+	for _, r := range f.requests() {
+		if r.URL.Path == "/222" && r.Header.Get("Cookie") == s.Cookie {
+			cookieLookups++
+		}
+	}
+	if cookieLookups != 1 {
+		t.Fatalf("cookie lookups %d", cookieLookups)
 	}
 }

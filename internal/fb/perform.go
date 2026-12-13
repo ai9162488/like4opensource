@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -129,9 +130,9 @@ func (s *Session) Perform(ctx context.Context, kind, objectID, text string) Resu
 func (s *Session) Subscribe(ctx context.Context, id string) Result {
 	switch s.Kind {
 	case LoginToken:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.subscribeToken(ctx, id) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.subscribeToken(ctx, id) })
 	case LoginCookie:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.subscribeCookie(ctx, id) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.subscribeCookie(ctx, id) })
 	}
 	return Result{Failed, noteUnsupported}
 }
@@ -144,9 +145,9 @@ func (s *Session) React(ctx context.Context, id, reaction string) Result {
 	}
 	switch s.Kind {
 	case LoginToken:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.reactToken(ctx, id, reaction) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.reactToken(ctx, id, reaction) })
 	case LoginCookie:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.reactCookie(ctx, id, reaction) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.reactCookie(ctx, id, reaction) })
 	}
 	return Result{Failed, noteUnsupported}
 }
@@ -156,7 +157,7 @@ func (s *Session) PostComment(ctx context.Context, id, text string) Result {
 	if s.Kind != LoginToken {
 		return Result{Failed, noteUnsupported}
 	}
-	return s.runAction(ctx, func(ctx context.Context) attempt { return s.commentToken(ctx, id, text) })
+	return s.runAction(ctx, publishing, func(ctx context.Context) attempt { return s.commentToken(ctx, id, text) })
 }
 
 // ShareToTimeline shares a post to the account's own timeline (token
@@ -165,16 +166,16 @@ func (s *Session) ShareToTimeline(ctx context.Context, id string) Result {
 	if s.Kind != LoginToken {
 		return Result{Failed, noteUnsupported}
 	}
-	return s.runAction(ctx, func(ctx context.Context) attempt { return s.shareToken(ctx, id) })
+	return s.runAction(ctx, publishing, func(ctx context.Context) attempt { return s.shareToken(ctx, id) })
 }
 
 // RequestGroupJoin asks to join a group.
 func (s *Session) RequestGroupJoin(ctx context.Context, gid string) Result {
 	switch s.Kind {
 	case LoginToken:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.joinGroupToken(ctx, gid) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.joinGroupToken(ctx, gid) })
 	case LoginCookie:
-		return s.runAction(ctx, func(ctx context.Context) attempt { return s.joinGroupCookie(ctx, gid) })
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.joinGroupCookie(ctx, gid) })
 	}
 	return Result{Failed, noteUnsupported}
 }
@@ -184,7 +185,7 @@ func (s *Session) RecommendPage(ctx context.Context, pageID, text string) Result
 	if s.Kind != LoginCookie {
 		return Result{Failed, noteUnsupported}
 	}
-	return s.runAction(ctx, func(ctx context.Context) attempt { return s.recommendPageCookie(ctx, pageID, text) })
+	return s.runAction(ctx, publishing, func(ctx context.Context) attempt { return s.recommendPageCookie(ctx, pageID, text) })
 }
 
 // attempt is what one try of an action produced.
@@ -198,6 +199,39 @@ type attempt struct {
 	final *Result
 	// err: transport or form-token failure.
 	err error
+	// beforeWrite: err happened before the action's write request was
+	// sent (e.g. while loading a page or the form token), so even a
+	// publishing action may safely try again.
+	beforeWrite bool
+}
+
+// retryMode says whether repeating an action can duplicate its effect.
+type retryMode int
+
+const (
+	// repeatable: follow, react, join. Repeating them is harmless, so every
+	// transport failure and "reduce the amount of data" reply is retried.
+	repeatable retryMode = iota
+	// publishing: comment, share, review. A timeout or dropped connection
+	// may come after Facebook already published, so only failures that
+	// prove nothing was sent are retried, and "reduce the amount of data"
+	// is final.
+	publishing
+)
+
+// failedBeforeSend reports transport errors that prove the request never
+// reached Facebook: proxy CONNECT refusal, dial failure, DNS failure.
+func failedBeforeSend(err error) bool {
+	var pe *netx.ProxyError
+	if errors.As(err, &pe) {
+		return true
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		return true
+	}
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func finalAttempt(out Outcome, note string) attempt {
@@ -206,13 +240,16 @@ func finalAttempt(out Outcome, note string) attempt {
 
 // runAction runs one action under the shared retry policy:
 //   - transport failures (netx.IsNetFailure) are retried, NetFail after
-//     maxAttemptsNet attempts;
-//   - "Please reduce the amount of data" is retried, at most
-//     maxAttemptsReduce attempts in total, waiting 1 s, 2 s, ... between;
+//     maxAttemptsNet attempts; for publishing actions only failures before
+//     the write (see failedBeforeSend, attempt.beforeWrite) are retried,
+//     any other one is NetFail at once;
+//   - "Please reduce the amount of data" is retried for repeatable actions,
+//     at most maxAttemptsReduce attempts in total, waiting 1 s, 2 s, ...;
 //   - the automation notice (Judge → Retry) is dismissed once and the action
-//     repeated; if dismissal fails or the notice comes back, the login is
-//     treated as dead.
-func (s *Session) runAction(ctx context.Context, try func(context.Context) attempt) Result {
+//     repeated. The login is treated as dead only when Facebook answers the
+//     dismissal without success or the notice comes back; a cancelled
+//     context or a network failure during dismissal is reported as such.
+func (s *Session) runAction(ctx context.Context, mode retryMode, try func(context.Context) attempt) Result {
 	netTries, reduceTries := 0, 0
 	noticeCleared := false
 	for {
@@ -238,6 +275,9 @@ func (s *Session) runAction(ctx context.Context, try func(context.Context) attem
 			if !netx.IsNetFailure(a.err) {
 				return Result{Failed, "request failed"}
 			}
+			if mode == publishing && !a.beforeWrite && !failedBeforeSend(a.err) {
+				return Result{NetFail, "network error"}
+			}
 			netTries++
 			if netTries >= maxAttemptsNet {
 				return Result{NetFail, "network error"}
@@ -247,7 +287,7 @@ func (s *Session) runAction(ctx context.Context, try func(context.Context) attem
 			}
 			continue
 		}
-		if strings.Contains(a.body, reduceDataText) {
+		if mode == repeatable && strings.Contains(a.body, reduceDataText) {
 			reduceTries++
 			if reduceTries < maxAttemptsReduce {
 				if s.wait(ctx, time.Duration(reduceTries)*time.Second) != nil {
@@ -258,13 +298,23 @@ func (s *Session) runAction(ctx context.Context, try func(context.Context) attem
 		}
 		out := Judge(a.body, s.Kind)
 		if out == Retry {
-			if !noticeCleared {
-				noticeCleared = true
-				if s.clearAutomationNotice(ctx) {
-					continue
-				}
+			if noticeCleared {
+				return Result{LoginDead, "automation notice"}
 			}
-			return Result{LoginDead, "automation notice"}
+			noticeCleared = true
+			ok, err := s.clearAutomationNotice(ctx)
+			switch {
+			case ok:
+				continue
+			case ctx.Err() != nil:
+				return Result{Failed, "cancelled"}
+			case err == nil, errors.Is(err, ErrLoginDead):
+				return Result{LoginDead, "automation notice"}
+			case netx.IsNetFailure(err):
+				return Result{NetFail, "network error"}
+			default:
+				return Result{Failed, "automation notice not dismissed"}
+			}
 		}
 		return Result{out, noteFor(out, a.body)}
 	}
@@ -311,8 +361,9 @@ var (
 
 // resolveStoryID turns a bare post id into "owner_post": first from the
 // group-post address the post redirects to (fetched without the login),
-// then from Graph id/from for tokens, and finally from the address as seen
-// by the cookie login when Graph lacks permission.
+// then from Graph id/from for tokens, and finally, when the session holds a
+// cookie and Graph lacks permission (or is not usable), from the address as
+// seen by that cookie. www requests never carry the OAuth header.
 func (s *Session) resolveStoryID(ctx context.Context, id string) (string, error) {
 	bare := &Session{HTTP: s.HTTP, UserAgent: s.UserAgent, Hosts: s.Hosts}
 	full, err := bare.groupPostID(ctx, id)
@@ -343,7 +394,8 @@ func (s *Session) resolveStoryID(ctx context.Context, id string) (string, error)
 		denied = strings.Contains(rep.Body, "Insufficient permission")
 	}
 	if denied && s.Cookie != "" {
-		if full, err := s.groupPostID(ctx, id); full != "" || err != nil {
+		withCookie := &Session{Kind: LoginCookie, Cookie: s.Cookie, HTTP: s.HTTP, UserAgent: s.UserAgent, Hosts: s.Hosts}
+		if full, err := withCookie.groupPostID(ctx, id); full != "" || err != nil {
 			return full, err
 		}
 	}
@@ -384,7 +436,10 @@ const (
 // clearAutomationNotice dismisses Facebook's "automated behaviour" notice.
 // Cookie logins use the www GraphQL endpoint with the form token; token
 // logins send the same mutation to the Graph GraphQL endpoint.
-func (s *Session) clearAutomationNotice(ctx context.Context) bool {
+// It returns (true, nil) when dismissed, (false, nil) when Facebook answered
+// without success, and (false, err) when no answer was obtained (transport
+// failure, cancellation, missing or dead form token).
+func (s *Session) clearAutomationNotice(ctx context.Context) (bool, error) {
 	var (
 		rep reply
 		err error
@@ -393,15 +448,18 @@ func (s *Session) clearAutomationNotice(ctx context.Context) bool {
 	case LoginCookie:
 		dtsg, ferr := s.loadFormToken(ctx)
 		if ferr != nil {
-			return false
+			return false, ferr
 		}
 		rep, err = s.wwwGraphQL(ctx, dtsg, noticeFriendly, noticeDocID, map[string]any{})
 	case LoginToken:
 		rep, err = s.tokenGraphQL(ctx, noticeFriendly, noticeDocID, map[string]any{})
 	default:
-		return false
+		return false, errors.New("fb: unknown login kind")
 	}
-	return err == nil && strings.Contains(rep.Body, `"success":true`)
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(rep.Body, `"success":true`), nil
 }
 
 // Shared helpers.

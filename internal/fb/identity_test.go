@@ -17,7 +17,8 @@ import (
 const testUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) TestAgent/1.0"
 
 // fakeFB serves every Facebook host from one httptest server and records
-// the requests it saw.
+// the requests it saw. Every request is checked for a token in its URL:
+// the token must travel only in the Authorization header.
 type fakeFB struct {
 	mu   sync.Mutex
 	seen []*http.Request
@@ -28,6 +29,13 @@ func newFakeFB(t *testing.T, h func(w http.ResponseWriter, r *http.Request)) *fa
 	t.Helper()
 	f := &fakeFB{}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if tok := strings.TrimPrefix(r.Header.Get("Authorization"), "OAuth "); tok != "" &&
+			(strings.Contains(r.URL.RawQuery, tok) || strings.Contains(r.URL.Path, tok)) {
+			t.Errorf("access token in URL: %s", r.URL.Path)
+		}
+		if strings.Contains(r.URL.RawQuery, "EAA") || strings.Contains(r.URL.Path, "EAA") {
+			t.Errorf("token-shaped value in URL: %s", r.URL.Path)
+		}
 		f.mu.Lock()
 		f.seen = append(f.seen, r.Clone(context.Background()))
 		f.mu.Unlock()

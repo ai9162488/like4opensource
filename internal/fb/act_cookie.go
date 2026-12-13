@@ -295,6 +295,7 @@ func (s *Session) joinGroupCookie(ctx context.Context, gid string) attempt {
 func (s *Session) recommendPageCookie(ctx context.Context, pageID, text string) attempt {
 	rep, stop := s.openWWW(ctx, "/"+url.PathEscape(pageID)+"/about")
 	if stop != nil {
+		stop.beforeWrite = true
 		return *stop
 	}
 	if m := reDelegatePage.FindStringSubmatch(rep.Body); m != nil {
@@ -304,7 +305,7 @@ func (s *Session) recommendPageCookie(ctx context.Context, pageID, text string) 
 	}
 	dtsg, err := s.formTokenFor(ctx, rep.Body)
 	if err != nil {
-		return attempt{err: err}
+		return attempt{err: err, beforeWrite: true}
 	}
 	actor := s.cookieActor()
 	session := randomUUID()

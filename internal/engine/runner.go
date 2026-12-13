@@ -77,11 +77,12 @@ type Runner struct {
 	mu         sync.Mutex
 	accts      map[string]*acctRun
 	order      []string
-	draining   map[string]chan struct{} // removed accounts whose loop is still finishing
-	blockCode  string                   // DENIED / ACCOUNT_LOCKED: everything stopped
-	pauseUntil time.Time                // BUSY: nobody fetches before this
-	claimed    map[string]time.Duration // job id -> mono time it was taken
-	autoAdded  map[string]bool          // uids already sent to accounts/add after ACCOUNT_INVALID
+	draining   map[string]chan struct{}        // removed accounts whose loop is still finishing
+	blockCode  string                          // DENIED / ACCOUNT_LOCKED: everything stopped
+	pauseUntil time.Time                       // BUSY: nobody fetches before this
+	claimed    map[string]time.Duration        // job id -> mono time it was taken
+	autoAdded  map[string]bool                 // uids accounts/add accepted after ACCOUNT_INVALID
+	blocks     map[string]map[string]time.Time // uid -> kind -> blocked until (wall clock)
 	listeners  []func()
 
 	wg      sync.WaitGroup
@@ -92,9 +93,10 @@ type Runner struct {
 
 // acctRun is the runner's record of one account. Fields are guarded by Runner.mu.
 type acctRun struct {
-	acc    vault.Account
-	status AccountStatus
-	run    *runHandle // nil when no loop is alive
+	acc      vault.Account
+	status   AccountStatus
+	run      *runHandle // nil when no loop is alive
+	lastEmit string     // state+note of the last wait/state feed event
 }
 
 // runHandle is one loop of an account.
@@ -140,6 +142,7 @@ func NewRunner(d Deps) *Runner {
 		draining:  map[string]chan struct{}{},
 		claimed:   map[string]time.Duration{},
 		autoAdded: map[string]bool{},
+		blocks:    map[string]map[string]time.Time{},
 	}
 	r.pool = &slotPool{limit: r.parallel}
 	return r
@@ -409,6 +412,7 @@ func (r *Runner) startLocked(a *acctRun, acc vault.Account) {
 	h := &runHandle{uid: acc.UID, cancel: cancel, done: make(chan struct{})}
 	a.run = h
 	a.acc = acc
+	a.lastEmit = ""
 	a.status = AccountStatus{UID: acc.UID, State: Ready, Note: "Queued",
 		EarnedToday: a.status.EarnedToday, JobsToday: a.status.JobsToday}
 	r.wg.Add(1)
@@ -445,15 +449,61 @@ func (r *Runner) claim(jobID string) bool {
 	return true
 }
 
-// markAutoAdded returns true the first time it is called for a uid.
-func (r *Runner) markAutoAdded(uid string) bool {
+// autoAddedBefore reports whether accounts/add already accepted this uid
+// after an ACCOUNT_INVALID answer (for the life of the process).
+func (r *Runner) autoAddedBefore(uid string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.autoAdded[uid] {
-		return false
-	}
+	return r.autoAdded[uid]
+}
+
+func (r *Runner) setAutoAdded(uid string) {
+	r.mu.Lock()
 	r.autoAdded[uid] = true
-	return true
+	r.mu.Unlock()
+}
+
+// blockKinds keeps kinds out of an account's requests until the given time.
+// Blocks are kept per uid for the life of the process, so Stop/Start or
+// Remove and re-add do not forget them.
+func (r *Runner) blockKinds(uid string, kinds []string, until time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m := r.blocks[uid]
+	if m == nil {
+		m = map[string]time.Time{}
+		r.blocks[uid] = m
+	}
+	for _, k := range kinds {
+		m[k] = until
+	}
+}
+
+// blockedNow returns the kinds still blocked for uid, dropping expired ones.
+func (r *Runner) blockedNow(uid string, now time.Time) map[string]bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]bool{}
+	for k, until := range r.blocks[uid] {
+		if now.Before(until) {
+			out[k] = true
+		} else {
+			delete(r.blocks[uid], k)
+		}
+	}
+	if len(r.blocks[uid]) == 0 {
+		delete(r.blocks, uid)
+	}
+	return out
+}
+
+// clearEmitted lets the next wait/state event through (a job happened).
+func (r *Runner) clearEmitted(a *acctRun, h *runHandle) {
+	r.mu.Lock()
+	if a.run == h {
+		a.lastEmit = ""
+	}
+	r.mu.Unlock()
 }
 
 func (r *Runner) pauseAll(until time.Time) {
@@ -575,16 +625,20 @@ func (r *Runner) update(a *acctRun, h *runHandle, f func(s *AccountStatus)) {
 		r.mu.Unlock()
 		return
 	}
-	old := a.status
 	f(&a.status)
 	nw := a.status
 	name := a.acc.Name
+	// One event per distinct wait/problem state: a repeated EMPTY (wait ends,
+	// Ready, Running, EMPTY again) must not flood the feed.
+	emit := false
+	if nw.State != Running && nw.State != Ready {
+		if key := nw.State + "\x00" + nw.Note; key != a.lastEmit {
+			a.lastEmit, emit = key, true
+		}
+	}
 	r.mu.Unlock()
 	r.changed()
-	if nw.State == old.State && (nw.Note == old.Note || nw.State != Waiting) {
-		return
-	}
-	if nw.State == Running || nw.State == Ready || r.d.Sink == nil {
+	if !emit || r.d.Sink == nil {
 		return
 	}
 	typ := feed.TypeState

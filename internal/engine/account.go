@@ -26,7 +26,6 @@ type loop struct {
 	checkedAt  time.Time // last good login check (zero: due now)
 	netFails   int       // consecutive network failures
 	failStreak int       // consecutive Failed outcomes
-	blocked    map[string]time.Time
 	day        string
 	earned     float64
 	jobs       int
@@ -49,7 +48,7 @@ func (r *Runner) runAccount(ctx context.Context, a *acctRun, h *runHandle, acc v
 	if ctx.Err() != nil {
 		return
 	}
-	lp := &loop{acc: acc, name: acc.Name, w: r.d.NewWorker(acc), isPage: acc.IsPage, blocked: map[string]time.Time{}}
+	lp := &loop{acc: acc, name: acc.Name, w: r.d.NewWorker(acc), isPage: acc.IsPage}
 	for ctx.Err() == nil {
 		if !r.pool.tryAcquire() {
 			r.update(a, h, func(s *AccountStatus) {
@@ -172,16 +171,17 @@ func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) 
 	}
 
 	tasks, err := r.d.API.FetchTasks(ctx, lp.acc.UID, kinds, 1)
+	if err == nil && len(tasks) > 0 {
+		// Even if Stop landed meanwhile: the task is ours now and is reported.
+		return r.handleTask(ctx, a, h, lp, tasks[0], kinds)
+	}
 	if ctx.Err() != nil {
 		return next{stop: true}
 	}
 	if err != nil {
 		return r.fetchFailed(ctx, a, h, lp, err)
 	}
-	if len(tasks) == 0 {
-		return next{wait: 20 * time.Second, state: Waiting, note: noteNoJobs}
-	}
-	return r.handleTask(ctx, a, h, lp, tasks[0], kinds)
+	return next{wait: 20 * time.Second, state: Waiting, note: noteNoJobs}
 }
 
 // checkLogin runs WhoAmI. ok=false means the cycle ends with n.
@@ -250,16 +250,11 @@ func (r *Runner) kindsFor(lp *loop, set vault.Settings, now time.Time) []string 
 		wanted = lp.acc.Kinds
 	}
 	supported := fb.Supports(lp.acc.Login, lp.isPage)
+	blocked := r.blockedNow(lp.acc.UID, now)
 	out := make([]string, 0, len(wanted))
 	for _, k := range wanted {
-		if !has(supported, k) || has(out, k) {
+		if !has(supported, k) || has(out, k) || blocked[k] {
 			continue
-		}
-		if until, ok := lp.blocked[k]; ok {
-			if now.Before(until) {
-				continue
-			}
-			delete(lp.blocked, k)
 		}
 		out = append(out, k)
 	}
@@ -295,7 +290,7 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 		r.pauseAll(r.d.Now().Add(ae.Wait()))
 		return next{wait: ae.Wait(), state: Waiting, note: "like4likes is busy"}
 	case l4l.CodeAccountInvalid:
-		if !r.markAutoAdded(uid) {
+		if r.autoAddedBefore(uid) {
 			return r.halt(a, h, NotAccepted, "like4likes did not accept this account")
 		}
 		res, aerr := r.d.API.AddAccounts(ctx, []string{uid})
@@ -303,12 +298,16 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 			return next{stop: true}
 		}
 		if aerr != nil {
+			// Not counted as the one auto add: it is tried again next time.
 			r.log().Warn("engine: auto add failed", "uid", uid, "err", aerr)
 			if r.applyGlobal(aerr) {
 				return next{stop: true}
 			}
-		} else if has(res.Invalid, uid) {
-			return r.halt(a, h, NotAccepted, "like4likes rejected this account")
+		} else {
+			r.setAutoAdded(uid)
+			if has(res.Invalid, uid) {
+				return r.halt(a, h, NotAccepted, "like4likes rejected this account")
+			}
 		}
 		return next{wait: invalidWait, state: PendingReview, note: "Sent to like4likes for review"}
 	case l4l.CodeAccountLocked, l4l.CodeDenied:
@@ -335,6 +334,8 @@ func (r *Runner) handleTask(ctx context.Context, a *acctRun, h *runHandle, lp *l
 	var res fb.Result
 	skipNote := ""
 	switch {
+	case ctx.Err() != nil: // stopped between fetch and start: report it undone
+		skipNote = "Stopped before the job started"
 	case !has(kinds, t.Kind): // R9: never perform what this login cannot do
 		skipNote = "Job type not available for this account"
 	case t.ObjectID == "":
@@ -386,14 +387,11 @@ func (r *Runner) handleTask(ctx context.Context, a *acctRun, h *runHandle, lp *l
 		lp.netFails, lp.failStreak = 0, 0
 	case fb.Blocked:
 		lp.netFails = 0
-		until := r.d.Now().Add(kindBlockFor)
+		hit := []string{t.Kind}
 		if has(reactionKinds, t.Kind) {
-			for _, k := range reactionKinds {
-				lp.blocked[k] = until
-			}
-		} else {
-			lp.blocked[t.Kind] = until
+			hit = reactionKinds
 		}
+		r.blockKinds(lp.acc.UID, hit, r.d.Now().Add(kindBlockFor))
 	case fb.LoginDead:
 		return r.halt(a, h, deadLoginState(lp.acc.Login, res.Note), "Update the login to continue")
 	case fb.NetFail:
@@ -471,6 +469,7 @@ func (r *Runner) record(a *acctRun, h *runHandle, lp *loop, outcome string, ev f
 	if r.d.Sink != nil {
 		r.d.Sink.Emit(ev)
 	}
+	r.clearEmitted(a, h)
 	earned, jobs := lp.earned, lp.jobs
 	r.update(a, h, func(s *AccountStatus) {
 		s.EarnedToday, s.JobsToday = earned, jobs

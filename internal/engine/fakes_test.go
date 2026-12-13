@@ -127,6 +127,8 @@ type fakeAPI struct {
 	// time each report call was given.
 	reportErr    error
 	reportBudget []time.Duration
+	// addErrs are returned by successive AddAccounts calls (nil = success).
+	addErrs []error
 }
 
 func (a *fakeAPI) FetchTasks(ctx context.Context, account string, kinds []string, limit int) ([]l4l.Task, error) {
@@ -173,6 +175,13 @@ func (a *fakeAPI) AddAccounts(ctx context.Context, uids []string) (l4l.AddResult
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.adds = append(a.adds, append([]string(nil), uids...))
+	if len(a.addErrs) > 0 {
+		err := a.addErrs[0]
+		a.addErrs = a.addErrs[1:]
+		if err != nil {
+			return l4l.AddResult{}, err
+		}
+	}
 	return a.addRes, nil
 }
 

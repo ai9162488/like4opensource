@@ -840,3 +840,131 @@ func TestReportErrorsApplyGlobally(t *testing.T) {
 		}
 	})
 }
+
+func TestRepeatedWaitEmitsOneEvent(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeEmpty, "avatar_missing"), apiErr(l4l.CodeEmpty, "avatar_missing"),
+		apiErr(l4l.CodeEmpty, "avatar_missing"))
+	e.r.Start("1001")
+	waitFor(t, "fourth fetch", func() bool { return len(e.api.fetchesFor("1001")) == 4 })
+	var waits int
+	for _, ev := range e.ring.ForUID("1001", 50) {
+		if ev.Type == feed.TypeWait {
+			waits++
+		}
+	}
+	if waits != 1 {
+		t.Fatalf("wait events = %d, want 1", waits)
+	}
+}
+
+func TestWaitEventAgainAfterJob(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", apiErr(l4l.CodeEmpty), task("j1", "follow", "1", 1), apiErr(l4l.CodeEmpty))
+	e.r.Start("1001")
+	waitFor(t, "fourth fetch", func() bool { return len(e.api.fetchesFor("1001")) == 4 })
+	var waits int
+	for _, ev := range e.ring.ForUID("1001", 50) {
+		if ev.Type == feed.TypeWait {
+			waits++
+		}
+	}
+	if waits != 2 {
+		t.Fatalf("wait events = %d, want 2 (a job in between)", waits)
+	}
+}
+
+func TestBlockSurvivesRestart(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result {
+		return fb.Result{Outcome: fb.Blocked}
+	}
+	e.script("1001", task("j1", "love", "111_222", 1))
+	e.r.Start("1001")
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+	noReactions := func(k []string) {
+		t.Helper()
+		for _, r := range reactionList {
+			if contains(k, r) {
+				t.Fatalf("blocked reaction %q requested again: %v", r, k)
+			}
+		}
+	}
+	e.r.Stop("1001")
+	e.waitIdle()
+	e.r.Start("1001")
+	waitFor(t, "fetch after restart", func() bool { return len(e.api.fetchesFor("1001")) == 3 })
+	noReactions(e.api.fetchesFor("1001")[2].kinds)
+
+	e.r.Remove("1001")
+	e.waitIdle()
+	e.r.Start("1001") // still in the vault: added back
+	waitFor(t, "fetch after re-add", func() bool { return len(e.api.fetchesFor("1001")) == 4 })
+	noReactions(e.api.fetchesFor("1001")[3].kinds)
+}
+
+func TestNonReactionBlockOnlyItself(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result {
+		return fb.Result{Outcome: fb.Blocked}
+	}
+	e.script("1001", task("j1", "follow", "1", 1))
+	e.r.Start("1001")
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
+	k := e.api.fetchesFor("1001")[1].kinds
+	if contains(k, "follow") || !contains(k, "like_page") || !contains(k, "like") || !contains(k, "join_group") {
+		t.Fatalf("kinds after a follow block = %v", k)
+	}
+}
+
+func TestWaitReleasesSlot(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+	e.setSettings(func(s *vault.Settings) { s.Parallel = 1 })
+	e.script("A", apiErr(l4l.CodeEmpty))
+	held := make(chan struct{})
+	var once sync.Once
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		if uid == "A" {
+			once.Do(func() { close(held) })
+			<-ctx.Done() // A stays in its EMPTY wait
+		}
+	}
+	e.r.Start("A")
+	select {
+	case <-held:
+	case <-time.After(3 * time.Second):
+		t.Fatal("A never waited")
+	}
+	e.r.Start("B")
+	waitFor(t, "B fetch while A waits", func() bool { return len(e.api.fetchesFor("B")) == 1 })
+}
+
+func TestTaskFetchedAtStopIsReported(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.script("1001", func([]string) ([]l4l.Task, error) {
+		e.r.Stop("1001") // Stop lands while the answer is on its way
+		return []l4l.Task{{JobID: "j1", Kind: "follow", ObjectID: "1", Reward: 1}}, nil
+	})
+	e.r.Start("1001")
+	e.waitIdle()
+	if n := len(e.performList()); n != 0 {
+		t.Fatalf("performed %d jobs after Stop", n)
+	}
+	if r := e.api.reportList(); len(r) != 1 || r[0] != (reportCall{"j1", false, false}) {
+		t.Fatalf("reports = %v, want j1 failed", r)
+	}
+}
+
+func TestAutoAddRetriedAfterError(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.api.addErrs = []error{&l4l.APIError{Code: l4l.CodeBadRequest, HTTP: 422}}
+	e.script("1001", apiErr(l4l.CodeAccountInvalid), apiErr(l4l.CodeAccountInvalid), apiErr(l4l.CodeAccountInvalid))
+	e.r.Start("1001")
+	e.waitIdle()
+	if adds := e.api.addList(); len(adds) != 2 {
+		t.Fatalf("AddAccounts calls = %v, want 2 (the first failed)", adds)
+	}
+	if st, _ := e.status("1001"); st.State != NotAccepted {
+		t.Fatalf("state = %q", st.State)
+	}
+}

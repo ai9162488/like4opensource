@@ -4,6 +4,7 @@ import { get, readable, writable } from 'svelte/store';
 import { api, errText, onEvent } from './api';
 import type { AccountView, DayStats, FeedEvent, GlobalView, Profile, Settings, UIState } from './api';
 import { PROBLEM_STATES } from './kinds';
+import type { PopState } from './ui';
 
 export type Route = 'loading' | 'connect' | 'main';
 
@@ -25,7 +26,8 @@ export const globalBlock = writable('');
 export const blockUntil = writable<string>('');
 export const selection = writable<Set<string>>(new Set());
 export const focusUID = writable<string | null>(null);
-export const openPopover = writable<string | null>(null);
+/** The one open popover (see ui.ts); null when none is open. */
+export const openPopover = writable<PopState | null>(null);
 /** Set when the window is closed while accounts are active; the UI asks "Stop and exit?". */
 export const confirmQuit = writable(false);
 

@@ -3,18 +3,52 @@
   import TitleBar from './components/TitleBar.svelte';
   import ConnectScreen from './components/ConnectScreen.svelte';
   import RunPanel from './components/RunPanel.svelte';
+  import AccountList from './components/AccountList.svelte';
+  import LiveFeed from './components/LiveFeed.svelte';
+  import DetailPanel from './components/DetailPanel.svelte';
+  import PopoverHost from './components/PopoverHost.svelte';
+  import ConfirmDialog from './components/ConfirmDialog.svelte';
   import { errText } from './lib/api';
-  import { accounts, initStore, route, settings } from './lib/store';
+  import { askRemove } from './lib/actions';
+  import { accounts, confirmQuit, focusUID, initStore, openPopover, route, selection, settings } from './lib/store';
+  import { confirmRequest, notice } from './lib/ui';
 
   let loadError = '';
 
   // The saved theme wins once the settings are loaded; dark until then.
   $: if ($settings) document.documentElement.dataset.theme = $settings.theme === 'light' ? 'light' : 'dark';
+  $: focused = $focusUID ? $accounts.find((a) => a.uid === $focusUID) : undefined;
+  // Leaving the main screen closes whatever was open on it.
+  $: if ($route !== 'main') openPopover.set(null);
 
   onMount(() => {
     initStore().catch((e) => (loadError = errText(e)));
   });
+
+  function typing(t: EventTarget | null): boolean {
+    const el = t as HTMLElement | null;
+    return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+  }
+
+  // Del removes the selected accounts (or the open one); Esc closes the
+  // details, then clears the selection. Popovers and dialogs handle Esc first.
+  function key(e: KeyboardEvent): void {
+    if ($route !== 'main' || $confirmRequest || $confirmQuit || typing(e.target)) return;
+    if (e.key === 'Delete') {
+      const uids = $selection.size > 0 ? [...$selection] : $focusUID ? [$focusUID] : [];
+      if (uids.length > 0) {
+        e.preventDefault();
+        openPopover.set(null);
+        askRemove(uids);
+      }
+    } else if (e.key === 'Escape' && !$openPopover) {
+      if ($focusUID) focusUID.set(null);
+      else if ($selection.size > 0) selection.set(new Set());
+    }
+  }
 </script>
+
+<svelte:window on:keydown={key} />
 
 <div class="app">
   <TitleBar full={$route === 'main'} />
@@ -23,16 +57,19 @@
   {:else if $route === 'main'}
     <div class="body">
       <RunPanel />
-      <section class="mid">
-        <div class="mh"><h3>Accounts<span>{$accounts.length}</span></h3></div>
-      </section>
-      <aside class="right">
-        <div class="rh"><h3>Live activity</h3><span>USDCoin · last 15 min</span></div>
-      </aside>
+      <AccountList />
+      {#if focused}
+        <DetailPanel a={focused} />
+      {:else}
+        <LiveFeed />
+      {/if}
     </div>
+    <PopoverHost />
+    {#if $notice}<div class="notice" role="status">{$notice}</div>{/if}
   {:else if loadError}
     <div class="fail" role="alert">{loadError}</div>
   {/if}
+  <ConfirmDialog />
 </div>
 
 <style>
@@ -42,16 +79,10 @@
     background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
     background-size: 28px 28px;
   }
-  /* Placeholders: Task 14 fills the accounts list and the live activity column. */
-  .mid { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 14px; padding: 20px 20px 0; }
-  .mh { display: flex; align-items: center; gap: 12px; }
-  .mh h3, .rh h3 { margin: 0; font-family: var(--f-display); font-weight: 600; }
-  .mh h3 { font-size: 18px; }
-  .mh h3 span { color: var(--mu); font-weight: 500; margin-left: 4px; }
-  .right { min-width: 0; min-height: 0; display: flex; flex-direction: column; border-left: 1px solid var(--ln); background: var(--bg); }
-  .rh { padding: 18px 18px 12px; display: flex; align-items: center; justify-content: space-between; }
-  .rh h3 { font-size: 15px; display: flex; align-items: center; gap: 8px; }
-  .rh h3::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 4px var(--oks); }
-  .rh span { font-size: 12px; color: var(--mu); }
   .fail { flex: 1; display: grid; place-items: center; color: var(--da); padding: 20px; text-align: center; }
+  .notice {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 60; max-width: 520px;
+    padding: 9px 14px; border-radius: 10px; border: 1px solid var(--ln2); background: var(--s1); color: var(--tx);
+    font-size: 12.5px; box-shadow: 0 16px 40px -16px rgba(0, 0, 0, .6);
+  }
 </style>

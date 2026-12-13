@@ -2,7 +2,7 @@
 // Every Go error rejects with a plain English sentence; errText turns any
 // rejection into a string the UI can show.
 import * as App from '../../wailsjs/go/main/App';
-import { BrowserOpenURL, EventsOn } from '../../wailsjs/runtime/runtime';
+import { BrowserOpenURL, ClipboardSetText, EventsOn } from '../../wailsjs/runtime/runtime';
 import type { feed, l4l, main, netx, selfupdate, vault } from '../../wailsjs/go/models';
 
 export type Profile = l4l.Profile;
@@ -69,6 +69,8 @@ export const api = {
   toggleMaximise: (): Promise<void> => App.ToggleMaximise(),
   quit: (): Promise<void> => App.Quit(),
   quitNow: (): Promise<void> => App.QuitNow(),
+
+  copy: (text: string): Promise<boolean> => ClipboardSetText(text),
 };
 
 export function openURL(url: string): void {

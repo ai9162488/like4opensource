@@ -2,10 +2,13 @@
   import Logo from './Logo.svelte';
   import { api } from '../lib/api';
   import { fmtUSDC, currencyLabel } from '../lib/money';
-  import { profile, settings, saveSettings } from '../lib/store';
+  import { openPopover, profile, settings, saveSettings } from '../lib/store';
+  import { togglePopover } from '../lib/ui';
 
   /** Main screen: show the account pill and the settings button. */
   export let full = false;
+
+  let gear: HTMLButtonElement;
 
   function initials(name: string): string {
     const parts = (name || '').split(/[^A-Za-z0-9]+/).filter(Boolean);
@@ -32,9 +35,15 @@
       <span>{currencyLabel($profile.Currency)}</span>
     </div>
   {/if}
-  <button class="ico" title="Theme" aria-label="Switch light or dark theme" on:click={toggleTheme}>◐</button>
+  <button class="ico" title="Theme" aria-label="Switch light or dark theme" disabled={!$settings} on:click={toggleTheme}>◐</button>
   {#if full}
-    <button class="ico" title="Settings" aria-label="Settings">⚙</button>
+    <button
+      bind:this={gear}
+      class="ico"
+      class:open={$openPopover?.key === 'settings'}
+      title="Settings"
+      aria-label="Settings"
+      on:click={() => togglePopover({ key: 'settings', kind: 'settings', anchor: gear, uids: [] })}>⚙</button>
   {/if}
   <div class="wc">
     <button title="Minimise" aria-label="Minimise" on:click={() => api.minimise()}>—</button>
@@ -63,7 +72,9 @@
   .who .coin { font-family: var(--f-mono); color: var(--tx); font-weight: 500; }
   button, .who { --wails-draggable: no-drag; }
   .ico { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; color: var(--mu); border: 1px solid transparent; }
-  .ico:hover { border-color: var(--ln); color: var(--tx2); }
+  .ico:hover:not(:disabled) { border-color: var(--ln); color: var(--tx2); }
+  .ico:disabled { opacity: .5; }
+  .ico.open { background: var(--pr); border-color: var(--pr); color: #fff; }
   .wc { display: flex; height: 48px; }
   .wc button { width: 46px; height: 48px; display: grid; place-items: center; color: var(--mu); font-size: 14px; }
   .wc button:hover { background: var(--s2); color: var(--tx); }

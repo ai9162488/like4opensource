@@ -86,14 +86,15 @@ type whoAmIFunc func(ctx context.Context, kind fb.LoginKind, secret, ua string, 
 
 // appDeps are the app's collaborators; nil fields get the real ones.
 type appDeps struct {
-	Store         *vault.Store
-	NewAPI        func(token string) likeAPI
-	NewRunner     func(engine.Deps) runner
-	WhoAmI        whoAmIFunc
-	Probe         func(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, error)
-	CheckUpdate   func(ctx context.Context) (*selfupdate.Release, error)
-	InstallUpdate func(ctx context.Context, rel *selfupdate.Release) error
-	Now           func() time.Time
+	Store          *vault.Store
+	NewAPI         func(token string) likeAPI
+	NewRunner      func(engine.Deps) runner
+	WhoAmI         whoAmIFunc
+	Probe          func(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, error)
+	CheckUpdate    func(ctx context.Context) (*selfupdate.Release, error)
+	DownloadUpdate func(ctx context.Context, rel *selfupdate.Release) (string, error)
+	RunInstaller   func(path string) error
+	Now            func() time.Time
 	// UI is used as is when set; otherwise the Wails runtime once started.
 	UI ui
 }
@@ -185,6 +186,7 @@ type App struct {
 	meCancel  context.CancelFunc
 
 	lookups *lookupCache
+	lookSem chan struct{} // at most 8 Facebook login checks at once, app-wide
 
 	statusTh  *throttle
 	persistTh *throttle
@@ -229,8 +231,11 @@ func newApp(d appDeps) *App {
 			return selfupdate.Check(ctx, selfupdate.ManifestURL, version)
 		}
 	}
-	if d.InstallUpdate == nil {
-		d.InstallUpdate = downloadAndRun
+	if d.DownloadUpdate == nil {
+		d.DownloadUpdate = downloadUpdate
+	}
+	if d.RunInstaller == nil {
+		d.RunInstaller = selfupdate.RunInstaller
 	}
 	a := &App{
 		d:     d,
@@ -243,6 +248,7 @@ func newApp(d appDeps) *App {
 	}
 	a.base, a.stopBase = context.WithCancel(context.Background())
 	a.lookups = newLookupCache(d.Now)
+	a.lookSem = make(chan struct{}, lookupParallel)
 	a.uiImpl = d.UI
 	set, err := a.store.LoadSettings()
 	if err != nil {
@@ -288,6 +294,17 @@ func (a *App) startup(ctx context.Context) {
 // shutdown stops every account (a job in hand is finished and reported,
 // waiting at most 20 s), saves the last states and closes the data store.
 func (a *App) shutdown(context.Context) {
+	a.drain()
+	a.statusTh.stop()
+	a.persistTh.stop()
+	a.noteStates()
+	a.flushStates()
+	a.stopBase()
+	a.store.Close()
+}
+
+// drain stops every account and waits (at most 20 s) for the loops to end.
+func (a *App) drain() {
 	a.eng.StopAll()
 	done := make(chan struct{})
 	go func() {
@@ -297,14 +314,8 @@ func (a *App) shutdown(context.Context) {
 	select {
 	case <-done:
 	case <-time.After(shutdownWait):
-		a.store.Logger().Warn("app: accounts still finishing at exit")
+		a.store.Logger().Warn("app: accounts still finishing")
 	}
-	a.statusTh.stop()
-	a.persistTh.stop()
-	a.noteStates()
-	a.flushStates()
-	a.stopBase()
-	a.store.Close()
 }
 
 // beforeClose asks the frontend to confirm when accounts are running.
@@ -890,15 +901,7 @@ func (a *App) RunAll() {
 	}
 	a.acctMu.Lock()
 	a.noteStatesLocked()
-	var uids []string
-	accs, _ := a.loadLocked()
-	for _, acc := range accs {
-		state, _ := a.savedStateLocked(acc)
-		if acc.Enabled && !isPlaceholder(acc.UID) && !stickyState(state) {
-			uids = append(uids, acc.UID)
-		}
-	}
-	a.eng.Start(uids...)
+	a.eng.Start(a.runnableLocked(nil)...)
 	a.acctMu.Unlock()
 }
 
@@ -906,17 +909,40 @@ func (a *App) RunAll() {
 func (a *App) StopAll() { a.eng.StopAll() }
 
 // StartAccounts starts the given accounts (also while Run all is off).
+// Accounts with a problem state are left alone: they start from their fix
+// (UpdateSecret / SetProxy).
 func (a *App) StartAccounts(uids []string) {
 	if !a.isConnected() {
 		return
 	}
-	var ok []string
-	for _, uid := range uids {
-		if !isPlaceholder(uid) {
-			ok = append(ok, uid)
+	a.acctMu.Lock()
+	a.noteStatesLocked()
+	a.eng.Start(a.runnableLocked(uids)...)
+	a.acctMu.Unlock()
+}
+
+// runnableLocked keeps the accounts that may start: enabled, with a real id
+// and no problem state (those need a fix first). nil uids means all.
+func (a *App) runnableLocked(uids []string) []string {
+	var want map[string]bool
+	if uids != nil {
+		want = map[string]bool{}
+		for _, u := range uids {
+			want[u] = true
 		}
 	}
-	a.eng.Start(ok...)
+	accs, _ := a.loadLocked()
+	var out []string
+	for _, acc := range accs {
+		if want != nil && !want[acc.UID] {
+			continue
+		}
+		state, _ := a.savedStateLocked(acc)
+		if acc.Enabled && !isPlaceholder(acc.UID) && !stickyState(state) {
+			out = append(out, acc.UID)
+		}
+	}
+	return out
 }
 
 // StopAccounts stops the given accounts; a job in hand is finished first.
@@ -1036,8 +1062,9 @@ func (a *App) CheckUpdate() (*selfupdate.Release, error) {
 	return rel, nil
 }
 
-// InstallUpdate downloads the release found by CheckUpdate, verifies it,
-// starts the installer and quits (accounts are stopped on the way out).
+// InstallUpdate downloads the release found by CheckUpdate and verifies
+// it, stops every account (a job in hand is finished and reported, at most
+// 20 s), starts the installer and quits.
 func (a *App) InstallUpdate() error {
 	a.updMu.Lock()
 	rel := a.release
@@ -1047,23 +1074,24 @@ func (a *App) InstallUpdate() error {
 	}
 	ctx, cancel := context.WithTimeout(a.base, installTimeout)
 	defer cancel()
-	if err := a.d.InstallUpdate(ctx, rel); err != nil {
+	path, err := a.d.DownloadUpdate(ctx, rel)
+	if err != nil {
+		return err
+	}
+	a.drain()
+	if err := a.d.RunInstaller(path); err != nil {
 		return err
 	}
 	a.QuitNow()
 	return nil
 }
 
-func downloadAndRun(ctx context.Context, rel *selfupdate.Release) error {
+func downloadUpdate(ctx context.Context, rel *selfupdate.Release) (string, error) {
 	dir := filepath.Join(os.TempDir(), "Like4LikesTool-update")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
+		return "", err
 	}
-	path, err := selfupdate.Download(ctx, rel, dir)
-	if err != nil {
-		return err
-	}
-	return selfupdate.RunInstaller(path)
+	return selfupdate.Download(ctx, rel, dir)
 }
 
 // Minimise minimises the window.

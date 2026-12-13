@@ -17,6 +17,7 @@ import (
 	"like4likes-tool/internal/feed"
 	"like4likes-tool/internal/l4l"
 	"like4likes-tool/internal/netx"
+	"like4likes-tool/internal/selfupdate"
 	"like4likes-tool/internal/vault"
 )
 
@@ -410,10 +411,14 @@ func TestAddImportedUnknownUIDNotSent(t *testing.T) {
 	if !ok || acc.State != engine.ProxyFailed {
 		t.Fatalf("placeholder account %+v (%v)", acc, ok)
 	}
-	if !strings.Contains(sum.Lines[1].Note, "not sent") || sum.Lines[1].Result != resultAdded {
+	if !strings.Contains(sum.Lines[1].Err, "not sent") || sum.Lines[1].Result != resultAdded || sum.Lines[1].Note == "" {
 		t.Errorf("line 2 = %+v", sum.Lines[1])
 	}
-	// The placeholder never runs.
+	if sum.Lines[0].Err != "" || sum.Lines[2].Err != "" || sum.Skipped != 0 {
+		t.Errorf("summary %+v", sum)
+	}
+	// The placeholder never runs, neither by Run all nor by Start.
+	h.app.StartAccounts([]string{ph, "100090000000003", "100090000000001"})
 	h.app.RunAll()
 	for _, uid := range h.eng.startedUIDs() {
 		if uid == ph || uid == "100090000000003" || uid == "100090000000001" {
@@ -472,10 +477,16 @@ func TestPreviewMarksAlreadyAdded(t *testing.T) {
 	if lines[3].Err == "" || lines[3].Result != "" {
 		t.Errorf("line 4 = %+v", lines[3])
 	}
+	// An id that cannot be read: added with a problem state, marked as not sent.
+	h.who.errs[tok(5)] = &net.OpError{Op: "dial", Err: errors.New("refused")}
+	pl := h.app.PreviewImport(tok(5), "auto", nil, proxyModeLine, "")
+	if len(pl) != 1 || pl[0].Result != engine.ProxyFailed || pl[0].Err == "" || pl[0].Note == "" || pl[0].UID != "" {
+		t.Errorf("unknown id line = %+v", pl)
+	}
 	// The secret match needs no Facebook call; a second preview is cached.
 	n := len(h.who.calls)
 	h.app.PreviewImport(text, "auto", nil, proxyModeLine, "")
-	if len(h.who.calls) != n || n != 2 {
+	if len(h.who.calls) != n || n != 3 {
 		t.Errorf("lookups %d then %d", n, len(h.who.calls))
 	}
 }
@@ -690,5 +701,48 @@ func TestLookupCacheSharesAndExpires(t *testing.T) {
 	c.get("k", fn)
 	if calls.Load() != 2 {
 		t.Errorf("expired entry reused: calls %d", calls.Load())
+	}
+}
+
+func TestAddImportedJoinsWhileRunning(t *testing.T) {
+	h := newHarness(t)
+	h.save(t, vault.Account{UID: "1001", Login: fb.LoginToken, Secret: tok(9), Enabled: true})
+	h.eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running})
+	h.who.ids[tok(1)] = fb.Identity{UID: "100090000000001"}
+	h.who.errs[tok(2)] = fmt.Errorf("%w (190)", fb.ErrLoginDead)
+	text := tok(1) + "\n100090000000002|" + tok(2)
+	if _, err := h.app.AddImported(text, "auto", nil, proxyModeLine, ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(h.eng.startedUIDs(), ","); got != "100090000000001" {
+		t.Errorf("started %q", got)
+	}
+}
+
+func TestInstallUpdateStopsAccountsBeforeInstaller(t *testing.T) {
+	h := newHarness(t)
+	var order []string
+	h.app.d.CheckUpdate = func(context.Context) (*selfupdate.Release, error) {
+		return &selfupdate.Release{Version: "0.2.0"}, nil
+	}
+	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release) (string, error) {
+		order = append(order, fmt.Sprintf("download(stopAll=%d)", h.eng.stopAll))
+		return "setup.exe", nil
+	}
+	h.app.d.RunInstaller = func(string) error {
+		order = append(order, fmt.Sprintf("install(stopAll=%d)", h.eng.stopAll))
+		return nil
+	}
+	if err := h.app.InstallUpdate(); err == nil {
+		t.Error("install without a checked release")
+	}
+	if rel, err := h.app.CheckUpdate(); err != nil || rel.Version != "0.2.0" {
+		t.Fatal(rel, err)
+	}
+	if err := h.app.InstallUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(order, " ") != "download(stopAll=0) install(stopAll=1)" || h.ui.quits != 1 || !h.app.quitting.Load() {
+		t.Errorf("order %v quits %d", order, h.ui.quits)
 	}
 }

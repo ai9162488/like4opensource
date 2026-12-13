@@ -52,9 +52,10 @@ func placeholderUID(secret string) string {
 	return placeholderPrefix + hex.EncodeToString(h[:6])
 }
 
-// PreviewLine is one row of the Add accounts preview. Err is set only for
-// lines that will not be added; Note explains a line that will be added
-// with a problem (its Result then names the problem state).
+// PreviewLine is one row of the Add accounts preview. A line is skipped
+// when Result is "" (Err says why) or "Already added". Otherwise it is
+// added: Result is Ready or the problem state it gets, Note explains the
+// problem, and Err is set when its id is unknown (added, not sent).
 type PreviewLine struct {
 	No         int    `json:"no"`
 	UID        string `json:"uid"`
@@ -178,7 +179,6 @@ func (a *App) planImport(text, format string, custom []string, mode, list string
 		}
 	}
 
-	sem := make(chan struct{}, lookupParallel)
 	var wg sync.WaitGroup
 	for _, it := range items {
 		if it.line.Err != "" || it.already || it.proxyErr != "" {
@@ -187,8 +187,8 @@ func (a *App) planImport(text, format string, custom []string, mode, list string
 		wg.Add(1)
 		go func(it *importItem) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			a.lookSem <- struct{}{}
+			defer func() { <-a.lookSem }()
 			it.id, it.idErr = a.lookupLine(it.line, it.proxy)
 			it.checked = true
 		}(it)
@@ -276,13 +276,15 @@ func (it *importItem) outcome() (state, note string) {
 		return "", ""
 	}
 	state, note = failState(it.line.Login, it.idErr, it.proxy == "")
-	if it.uid() == "" {
-		if state == "" {
-			state = engine.ProxyFailed
-		}
-		note += ". " + noteNoID
+	if it.uid() == "" && state == "" {
+		state = engine.ProxyFailed
 	}
 	return state, note
+}
+
+// skipped reports lines that are not added because of an error.
+func (it *importItem) skipped() bool {
+	return it.line.Err != "" || it.proxyErr != "" || it.dupOf > 0
 }
 
 func (it *importItem) preview() PreviewLine {
@@ -307,6 +309,9 @@ func (it *importItem) preview() PreviewLine {
 	pl.Result, pl.Note = resultReady, note
 	if state != "" {
 		pl.Result = state
+	}
+	if pl.UID == "" {
+		pl.Err = noteNoID // added, but not sent to like4likes
 	}
 	return pl
 }
@@ -334,7 +339,7 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 	}
 	sum := AddSummary{Invalid: []string{}, Lines: make([]PreviewLine, 0, len(items))}
 	now := a.d.Now()
-	var send []string
+	var send, added []string
 
 	a.acctMu.Lock()
 	accs, err := a.loadLocked()
@@ -345,14 +350,14 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 	uids, secrets := existing(accs)
 	for _, it := range items {
 		pl := it.preview()
-		if pl.Err != "" {
+		if it.skipped() {
 			sum.Skipped++
 			sum.Lines = append(sum.Lines, pl)
 			continue
 		}
 		uid := it.uid()
 		if pl.Result == resultAlready || secrets[it.line.Secret] || (uid != "" && uids[uid]) {
-			pl.Result, pl.Note = resultAlready, ""
+			pl.Result, pl.Note, pl.Err = resultAlready, "", ""
 			sum.Already++
 			sum.Lines = append(sum.Lines, pl)
 			continue
@@ -372,6 +377,7 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 			send = append(send, uid)
 		}
 		pl.UID, pl.Result = acc.UID, resultAdded
+		added = append(added, acc.UID)
 		accs = append(accs, acc)
 		uids[acc.UID], secrets[acc.Secret] = true, true
 		sum.Added++
@@ -396,6 +402,13 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 				sum.Invalid = res.Invalid
 			}
 		}
+	}
+	// While accounts are running, new ones join (pending ones start
+	// earning as soon as like4likes approves them).
+	if len(added) > 0 && a.isConnected() && a.running() {
+		a.acctMu.Lock()
+		a.eng.Start(a.runnableLocked(added)...)
+		a.acctMu.Unlock()
 	}
 	a.statusTh.kick()
 	return sum, nil
@@ -729,14 +742,13 @@ func (a *App) recheck(uids []string, start bool) {
 	a.acctMu.Unlock()
 
 	results := make([]checkResult, len(targets))
-	sem := make(chan struct{}, lookupParallel)
 	var wg sync.WaitGroup
 	for i, acc := range targets {
 		wg.Add(1)
 		go func(i int, acc vault.Account) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			a.lookSem <- struct{}{}
+			defer func() { <-a.lookSem }()
 			r := checkResult{acc: acc}
 			p, err := netx.ParseProxy(acc.Proxy)
 			if err != nil {

@@ -153,7 +153,8 @@ func TestReactBareIDResolveNetworkFailure(t *testing.T) {
 		// Drop the connection on the lookup.
 		hj, ok := w.(http.Hijacker)
 		if !ok {
-			t.Fatal("no hijacker")
+			t.Error("no hijacker")
+			return
 		}
 		c, _, _ := hj.Hijack()
 		c.Close()
@@ -166,9 +167,11 @@ func TestReactBareIDResolveNetworkFailure(t *testing.T) {
 
 func TestCookieRejectedRequestIsFailed(t *testing.T) {
 	for _, kind := range []string{"wow", "follow"} {
+		helps := 0
 		f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/help/":
+				helps++
 				io.WriteString(w, `<input name="fb_dtsg" value="DTSG1" />`)
 			case isGraphQL(r):
 				io.WriteString(w, wwwRejectedReply)
@@ -180,6 +183,11 @@ func TestCookieRejectedRequestIsFailed(t *testing.T) {
 		got := s.Perform(context.Background(), kind, barePost, "")
 		if got.Outcome != Failed || !strings.Contains(got.Note, "1357054") {
 			t.Fatalf("%s: %+v", kind, got)
+		}
+		// The rejected form values are not reused: the next action reloads them.
+		s.Perform(context.Background(), kind, barePost, "")
+		if helps != 2 {
+			t.Fatalf("%s: form page loaded %d times, want 2", kind, helps)
 		}
 	}
 }

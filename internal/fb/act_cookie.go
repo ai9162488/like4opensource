@@ -101,9 +101,10 @@ const rejectedRequestCode = `"error":1357054`
 
 // cookieReplyStop decides www replies that Judge does not know: the "you
 // are blocked" help link and checkpoint ids (as sentinel bodies), and a
-// rejected request (Failed). It returns nil when the action must look at
+// rejected request (Failed; the cached form values are dropped so the next
+// action loads fresh ones). It returns nil when the action must look at
 // the reply itself.
-func cookieReplyStop(body string) *attempt {
+func (s *Session) cookieReplyStop(body string) *attempt {
 	if strings.Contains(body, blockedHelpPath) {
 		return &attempt{body: sentinelBlocked}
 	}
@@ -113,6 +114,7 @@ func cookieReplyStop(body string) *attempt {
 		}
 	}
 	if strings.Contains(body, rejectedRequestCode) {
+		s.dropFormToken()
 		a := finalAttempt(Failed, "request rejected by Facebook (1357054)")
 		return &a
 	}
@@ -179,7 +181,7 @@ func (s *Session) subscribeCookie(ctx context.Context, id string) attempt {
 	if err != nil {
 		return attempt{err: err}
 	}
-	if stop := cookieReplyStop(rep.Body); stop != nil {
+	if stop := s.cookieReplyStop(rep.Body); stop != nil {
 		return *stop
 	}
 	b := rep.Body
@@ -237,7 +239,7 @@ func (s *Session) reactCookie(ctx context.Context, id, reaction string) attempt 
 	if err != nil {
 		return attempt{err: err}
 	}
-	if stop := cookieReplyStop(rep.Body); stop != nil {
+	if stop := s.cookieReplyStop(rep.Body); stop != nil {
 		return *stop
 	}
 	var v struct {
@@ -308,7 +310,7 @@ func (s *Session) joinGroupCookie(ctx context.Context, gid string) attempt {
 	if err != nil {
 		return attempt{err: err}
 	}
-	if stop := cookieReplyStop(rep.Body); stop != nil {
+	if stop := s.cookieReplyStop(rep.Body); stop != nil {
 		return *stop
 	}
 	var v struct {
@@ -387,7 +389,7 @@ func (s *Session) recommendPageCookie(ctx context.Context, pageID, text string) 
 	if err != nil {
 		return attempt{err: err}
 	}
-	if stop := cookieReplyStop(rep.Body); stop != nil {
+	if stop := s.cookieReplyStop(rep.Body); stop != nil {
 		return *stop
 	}
 	var v struct {

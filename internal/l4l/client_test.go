@@ -228,6 +228,31 @@ func TestRetryAfterCapped(t *testing.T) {
 	}
 }
 
+func TestRetryAfterEdgeValues(t *testing.T) {
+	for _, tc := range []struct {
+		hdr  string
+		want time.Duration
+	}{
+		{"99999999999", 5 * time.Minute},
+		{"9999999999999999999", 30 * time.Second}, // unparseable: default
+		{"-5", 30 * time.Second},
+		{"0", 30 * time.Second},
+		{"45", 45 * time.Second},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", tc.hdr)
+			w.WriteHeader(429)
+			io.WriteString(w, `{"ok":false,"error":"WAIT"}`)
+		}))
+		_, err := New(srv.URL, "t").Me(context.Background())
+		srv.Close()
+		var ae *APIError
+		if !errors.As(err, &ae) || ae.Wait() != tc.want {
+			t.Errorf("Retry-After %q: err = %v wait %v, want %v", tc.hdr, err, ae.Wait(), tc.want)
+		}
+	}
+}
+
 func TestNewDefaults(t *testing.T) {
 	c := New("", "t")
 	if c.BaseURL != DefaultBaseURL || c.HTTP.Timeout != 30*time.Second {
@@ -289,6 +314,7 @@ func TestObjectIDFromTarget(t *testing.T) {
 		"https://www.facebook.com/groups/mygroup/permalink/pfbid1":   "pfbid1",
 		"https://www.facebook.com/photo.php?fbid=123&set=a.1":        "123",
 		"https://www.facebook.com/somepage/videos/555/":              "555",
+		"https://www.facebook.com/groups/4242/videos/888/":           "888",
 		"https://www.facebook.com/watch/?v=777":                      "777",
 		"https://www.facebook.com/share/p/AbC/":                      "",
 		"https://www.facebook.com/reel/99":                           "",

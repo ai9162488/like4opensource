@@ -122,7 +122,11 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	ae := &APIError{Code: env.Error, HTTP: resp.StatusCode, Reasons: env.Reasons}
 	if s := resp.Header.Get("Retry-After"); s != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
-			ae.RetryAfter = min(time.Duration(n)*time.Second, maxRetryAfter)
+			if n >= int(maxRetryAfter/time.Second) {
+				ae.RetryAfter = maxRetryAfter
+			} else {
+				ae.RetryAfter = time.Duration(n) * time.Second
+			}
 		}
 	}
 	return ae
@@ -209,6 +213,7 @@ var (
 	reHost    = regexp.MustCompile(`^https?://(?:(?:www|m|web|mobile)\.)?(?:facebook|fb)\.com/`)
 	reDigits  = regexp.MustCompile(`^\d+$`)
 	reGroupP  = regexp.MustCompile(`^groups/([^/?#]+)/(?:posts|permalink)/([^/?#]+)`)
+	reGroupV  = regexp.MustCompile(`^groups/[^/?#]+/videos/([^/?#]+)`)
 	reGroup   = regexp.MustCompile(`^groups/([^/?#]+)`)
 	rePost    = regexp.MustCompile(`^([^/?#]+)/posts/([^/?#]+)`)
 	reVideo   = regexp.MustCompile(`^[^/?#]+/videos/([^/?#]+)`)
@@ -233,6 +238,9 @@ func objectIDFromTarget(target string) string {
 			return m[1] + "_" + m[2]
 		}
 		return m[2]
+	}
+	if m := reGroupV.FindStringSubmatch(p); m != nil {
+		return m[1]
 	}
 	if m := reGroup.FindStringSubmatch(p); m != nil {
 		return m[1]

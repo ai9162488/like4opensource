@@ -4,6 +4,7 @@ package intake
 
 import (
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 
@@ -82,7 +83,7 @@ func Parse(text string, f Format, custom []string) []Line {
 type fields struct{ token, cookie, proxy, uid string }
 
 func parseLine(s string, f Format, custom []string) Line {
-	s = stripQuotes(s)
+	s = stripWrap(s)
 	switch f {
 	case FormatTokenProxy:
 		return explicit(s, []string{"token", "proxy"})
@@ -110,10 +111,12 @@ func parseLine(s string, f Format, custom []string) Line {
 	return auto(s)
 }
 
-func stripQuotes(s string) string {
+// stripWrap removes quotes that wrap the whole line, only when the same quote
+// does not appear anywhere else (so CSV-style "a","b" is left for per-field trimming).
+func stripWrap(s string) string {
 	for {
 		s = strings.TrimSpace(s)
-		if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] && !strings.ContainsRune(s[1:len(s)-1], rune(s[0])) {
 			s = s[1 : len(s)-1]
 			continue
 		}
@@ -121,9 +124,12 @@ func stripQuotes(s string) string {
 	}
 }
 
+// trimQuotes trims quote characters and spaces from both ends of one field.
+func trimQuotes(s string) string { return strings.Trim(s, "\"' \t") }
+
 func cleanCookie(c string) string {
-	c = strings.TrimSpace(cookieRe.ReplaceAllString(stripQuotes(c), ""))
-	return strings.TrimRight(c, "; \t\"'")
+	c = strings.TrimSpace(cookieRe.ReplaceAllString(trimQuotes(c), ""))
+	return strings.Trim(c, "; \t\"'")
 }
 
 // auto finds the cookie run first, then splits what remains on any separator.
@@ -141,7 +147,7 @@ func auto(s string) Line {
 	}
 	parts := softSplit.Split(rest, -1)
 	for i, p := range parts {
-		p = stripQuotes(p)
+		p = trimQuotes(p)
 		parts[i] = p
 		if fl.token == "" {
 			fl.token = tokenRe.FindString(p)
@@ -154,29 +160,39 @@ func auto(s string) Line {
 		if p == "" || tokenRe.MatchString(p) || uidRe.MatchString(p) {
 			continue
 		}
-		if looksLikeProxy(p) {
-			if spec, err := netx.ParseProxy(p); err == nil {
-				fl.proxy = spec.String()
-				break
-			} else if strings.Contains(p, "://") {
-				return Line{Err: fmt.Sprintf("Proxy %q is not valid.", p)}
-			}
+		if spec, ok, err := autoProxy(p); err != nil {
+			return Line{Err: errProxy}
+		} else if ok {
+			fl.proxy = spec
+			break
 		}
 	}
 	return build(fl)
 }
 
-// looksLikeProxy keeps passwords such as "ab:1234" from being read as proxies.
-func looksLikeProxy(p string) bool {
-	if strings.Contains(p, "://") || strings.HasPrefix(p, "[") {
-		return true
+// errProxy never echoes the field: it may hold a password.
+const errProxy = "The proxy is not valid. Use host:port, host:port:user:pass or http://host:port."
+
+// autoProxy decides whether a free-form field is a proxy. Without a scheme only
+// an IP address (IPv4 or bracketed IPv6) or localhost qualifies, so passwords
+// such as "my.pass:1234" or "abc@host.com:99" are never misread. Host names are
+// accepted only with an http:// or socks5:// prefix.
+func autoProxy(p string) (string, bool, error) {
+	scheme := strings.Contains(p, "://")
+	if !scheme && !strings.Contains(p, ":") {
+		return "", false, nil
 	}
-	host := p
-	if i := strings.LastIndex(host, "@"); i >= 0 {
-		host = host[i+1:]
+	spec, err := netx.ParseProxy(p)
+	if err != nil {
+		if scheme {
+			return "", false, err
+		}
+		return "", false, nil
 	}
-	host, _, _ = strings.Cut(host, ":")
-	return strings.Contains(host, ".") || host == "localhost"
+	if !scheme && spec.Host != "localhost" && net.ParseIP(spec.Host) == nil {
+		return "", false, nil
+	}
+	return spec.String(), true, nil
 }
 
 func explicit(s string, roles []string) Line {
@@ -186,7 +202,7 @@ func explicit(s string, roles []string) Line {
 		if i >= len(roles) {
 			break
 		}
-		c = stripQuotes(c)
+		c = trimQuotes(c)
 		if c == "" {
 			continue
 		}
@@ -208,7 +224,7 @@ func explicit(s string, roles []string) Line {
 		case "proxy":
 			spec, err := netx.ParseProxy(c)
 			if err != nil {
-				return Line{Err: fmt.Sprintf("Proxy %q is not valid.", c)}
+				return Line{Err: errProxy}
 			}
 			fl.proxy = spec.String()
 		case "uid":

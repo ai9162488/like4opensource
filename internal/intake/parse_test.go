@@ -109,7 +109,7 @@ func TestTokenProxyFormat(t *testing.T) {
 	if got[1].Err == "" {
 		t.Errorf("cookie in token column must fail: %+v", got[1])
 	}
-	if got[2].Err != `Proxy "bad" is not valid.` {
+	if got[2].Err != errProxy {
 		t.Errorf("bad proxy err = %q", got[2].Err)
 	}
 	if got[3].Err != "" || got[3].Proxy != "" {
@@ -164,5 +164,48 @@ func TestDuplicates(t *testing.T) {
 	}
 	if got[4].Err != "" {
 		t.Errorf("tokB first valid use after errored dup: %q", got[4].Err)
+	}
+}
+
+func TestCSVQuotedFields(t *testing.T) {
+	for _, in := range []string{`"` + tokA + `","1.2.3.4:80"`, `'` + tokA + `','1.2.3.4:80'`} {
+		l := Parse(in, FormatAuto, nil)[0]
+		if l.Err != "" || l.Secret != tokA || l.Proxy != "http://1.2.3.4:80" {
+			t.Errorf("auto %q = %+v", in, l)
+		}
+	}
+	l := Parse(`"`+tokA+`"|"1.2.3.4:80"`, FormatTokenProxy, nil)[0]
+	if l.Err != "" || l.Proxy != "http://1.2.3.4:80" {
+		t.Errorf("explicit = %+v", l)
+	}
+}
+
+func TestPasswordsAreNotProxies(t *testing.T) {
+	for _, pw := range []string{"my.pass:1234", "Pass.word:8080", "Jess@2024", "abc@host.com:99", "user:pw@my.host:80"} {
+		l := Parse("100089441207733|"+pw+"|"+tokA, FormatAuto, nil)[0]
+		if l.Err != "" || l.Proxy != "" {
+			t.Errorf("%q misread: %+v", pw, l)
+		}
+	}
+	l := Parse("100089441207733|Jess@2024|JBSWY3DPEHPK3PXP|c_user=100089441207733; xs=7%3Aabc|"+tokA+"|45.86.201.14:8000:u1:p1", FormatAuto, nil)[0]
+	if l.Err != "" || l.Proxy != "http://u1:p1@45.86.201.14:8000" || l.Secret != tokA {
+		t.Errorf("mockup line 1 = %+v", l)
+	}
+	for in, want := range map[string]string{
+		tokA + "|http://proxy.example.com:8080": "http://proxy.example.com:8080",
+		tokA + "|localhost:3128":                "http://localhost:3128",
+		tokA + "|u:p@1.2.3.4:80":                "http://u:p@1.2.3.4:80",
+		tokA + "|[2001:db8::1]:8080":            "http://[2001:db8::1]:8080",
+	} {
+		if l := Parse(in, FormatAuto, nil)[0]; l.Proxy != want {
+			t.Errorf("%q proxy = %q want %q", in, l.Proxy, want)
+		}
+	}
+	l = Parse(tokA+"|socks5://u:secretpw@host:99999", FormatAuto, nil)[0]
+	if l.Err == "" || strings.Contains(l.Err, "secretpw") {
+		t.Errorf("err = %q", l.Err)
+	}
+	if l = Parse(tokA+"|my.host.com:80", FormatTokenProxy, nil)[0]; l.Err != "" || l.Proxy != "http://my.host.com:80" {
+		t.Errorf("explicit hostname proxy = %+v", l)
 	}
 }

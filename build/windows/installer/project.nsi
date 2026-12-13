@@ -60,8 +60,10 @@ ManifestDPIAware true
 
 !insertmacro MUI_PAGE_WELCOME # Welcome to the installer page.
 # !insertmacro MUI_PAGE_LICENSE "resources\eula.txt" # Adds a EULA page to the installer
-!insertmacro MUI_PAGE_DIRECTORY # In which folder install page.
+!insertmacro MUI_PAGE_DIRECTORY # In which folder install page (uninstall removes only our own files, see below).
 !insertmacro MUI_PAGE_INSTFILES # Installing page.
+# "Run Like4LikesTool" box on the last page.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXECUTABLE}"
 !insertmacro MUI_PAGE_FINISH # Finished installation page.
 
 !insertmacro MUI_UNPAGE_INSTFILES # Uinstalling page
@@ -79,6 +81,32 @@ ShowInstDetails show # This will always show the installation details.
 
 Function .onInit
    !insertmacro wails.checkArchitecture
+   Call waitForAppExit
+FunctionEnd
+
+# The app's self-update starts this installer ("/S /D=<app folder>") just
+# before the app quits. A running exe cannot be opened for writing, so wait
+# until it can (the app has exited), at most 30 s (60 x 500 ms). When not
+# silent, ask the user to close the app instead.
+Function waitForAppExit
+    StrCpy $R1 0
+    l4l_wait:
+        IfFileExists "$INSTDIR\${PRODUCT_EXECUTABLE}" 0 l4l_free
+        ClearErrors
+        FileOpen $R0 "$INSTDIR\${PRODUCT_EXECUTABLE}" a
+        IfErrors l4l_busy
+        FileClose $R0
+        Goto l4l_free
+    l4l_busy:
+        IfSilent l4l_silent
+        MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${INFO_PRODUCTNAME} is running. Close it, then press Retry." IDRETRY l4l_wait
+        Abort
+    l4l_silent:
+        IntOp $R1 $R1 + 1
+        IntCmp $R1 60 l4l_free
+        Sleep 500
+        Goto l4l_wait
+    l4l_free:
 FunctionEnd
 
 Section
@@ -104,14 +132,24 @@ Section
     WriteRegStr HKCU "${UNINST_KEY}" "DisplayIcon" "$INSTDIR\${PRODUCT_EXECUTABLE}"
     WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$\"$INSTDIR\uninstall.exe$\""
     WriteRegStr HKCU "${UNINST_KEY}" "QuietUninstallString" "$\"$INSTDIR\uninstall.exe$\" /S"
+
+    # A silent install is how the app updates itself: start the new version.
+    IfSilent 0 +2
+        Exec '"$INSTDIR\${PRODUCT_EXECUTABLE}"'
 SectionEnd
 
+# Uninstall removes only what the installer wrote: the exe, the uninstaller,
+# the shortcuts and the registry key. The folder is removed only when it is
+# then empty (plain RMDir, never /r), so a folder the user picked keeps their
+# other files. Accounts and settings in %APPDATA%\Like4LikesTool are kept.
 Section "uninstall"
     !insertmacro wails.setShellContext
 
-    RMDir /r "$AppData\${PRODUCT_EXECUTABLE}" # Remove the WebView2 DataPath
+    # WebView2 cache of this app's window (%APPDATA%\Like4LikesTool.exe, named
+    # after the exe): browser cache only, never the accounts folder.
+    RMDir /r "$AppData\${PRODUCT_EXECUTABLE}"
 
-    RMDir /r $INSTDIR
+    Delete "$INSTDIR\${PRODUCT_EXECUTABLE}"
 
     Delete "$SMPROGRAMS\${INFO_PRODUCTNAME}.lnk"
     Delete "$DESKTOP\${INFO_PRODUCTNAME}.lnk"
@@ -121,4 +159,6 @@ Section "uninstall"
 
     Delete "$INSTDIR\uninstall.exe"
     DeleteRegKey HKCU "${UNINST_KEY}"
+
+    RMDir "$INSTDIR"
 SectionEnd

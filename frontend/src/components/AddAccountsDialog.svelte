@@ -40,14 +40,14 @@
 
   let dlg: HTMLDivElement;
   let ta: HTMLTextAreaElement;
-  let layer: HTMLDivElement;
 
   $: fallback = $settings?.proxyFallback === 'list' ? 'list' : 'direct';
   $: needList = proxyMode === 'list' || (proxyMode === 'line' && fallback === 'list');
 
   // Custom order: one role per column, guessed from the first line when the
   // format is picked; columns follow the widest pasted line (2–8).
-  $: columns = Math.min(8, Math.max(2, columnCount(text)));
+  $: allLines = textLines(text);
+  $: columns = Math.min(8, Math.max(2, columnCount(allLines)));
   $: if (format === 'custom' && custom.length !== columns) custom = resize(custom, columns);
   function resize(cur: Role[], n: number): Role[] {
     if (cur.length === 0) return guessRoles(text, n);
@@ -56,7 +56,15 @@
 
   // ---- highlight overlay ----
   $: skippedNos = new Set(lines.filter((l) => !dirty && lineKind(l) === 'bad').map((l) => l.no));
-  $: overlay = overlayHTML(text, format, custom, skippedNos);
+  // Only the lines in view are drawn; the layer is moved under the textarea's scroll.
+  // Line height is a whole pixel value so line N sits exactly at N × LINE_H in both.
+  const LINE_H = 22;
+  let scrollTop = 0;
+  let scrollLeft = 0;
+  let viewH = 92;
+  $: first = Math.max(0, Math.floor(scrollTop / LINE_H) - 2);
+  $: shownLines = allLines.slice(first, first + Math.ceil(viewH / LINE_H) + 5);
+  $: overlay = overlayHTML(shownLines, first, format, custom, skippedNos);
   // The preview rows describe the inputs they were made from, not the text being edited.
   let shown: { text: string; format: Format; custom: Role[] } = { text: '', format: 'auto', custom: [] };
   $: info = lineInfo(textLines(shown.text), shown.format, shown.custom);
@@ -74,7 +82,10 @@
   }
 
   function syncScroll(): void {
-    if (layer && ta) layer.style.transform = `translate(${-ta.scrollLeft}px, ${-ta.scrollTop}px)`;
+    if (!ta) return;
+    scrollTop = ta.scrollTop;
+    scrollLeft = ta.scrollLeft;
+    viewH = ta.clientHeight;
   }
 
   // ---- preview (debounced 400 ms, newest answer wins) ----
@@ -113,9 +124,7 @@
         dialogErr = '';
         lines = res;
       }
-      // A line that is gone or now fine closes its fix box.
-      const sel = res.find((l) => l.no === selected);
-      if (!sel || lineKind(sel) === 'ready' || lineKind(sel) === 'already') selected = null;
+      selected = followSelection(asked.text, res);
       dirty = false;
     } catch (e) {
       if (my !== seq) return;
@@ -150,9 +159,33 @@
     tick().then(() => ta?.focus());
   }
 
+  // The open fix box belongs to a line of text, not to a number: lines move
+  // when the text above them changes.
+  $: selectedRaw = rawOf(selected);
+  function rawOf(no: number | null): string | null {
+    return no === null ? null : (textLines(shown.text)[no - 1] ?? null);
+  }
+
+  /** Where the selected line is in a new preview (null: gone, moved ambiguously, or now fine). */
+  function followSelection(newText: string, res: PreviewLine[]): number | null {
+    if (selected === null || selectedRaw === null) return null;
+    const ls = textLines(newText);
+    let no: number | null = ls[selected - 1] === selectedRaw ? selected : null;
+    if (no === null) {
+      const at = ls.flatMap((l, i) => (l === selectedRaw ? [i + 1] : []));
+      no = at.length === 1 ? at[0] : null;
+    }
+    const pl = res.find((l) => l.no === no);
+    return pl && lineKind(pl) !== 'ready' && lineKind(pl) !== 'already' ? no : null;
+  }
+
   function skip(no: number): void {
     const ls = textLines(text);
-    if (no < 1 || no > ls.length) return;
+    // Edited since the preview: that number may now be another account.
+    if (no !== selected || ls[no - 1] !== selectedRaw) {
+      selected = null;
+      return;
+    }
     ls.splice(no - 1, 1);
     text = ls.join('\n');
     selected = null;
@@ -313,7 +346,7 @@
         <FormatPicker bind:format bind:custom />
         <div class="lbl">Paste accounts · one per line</div>
         <div class="ta" class:drop={dragging > 0}>
-          <div class="hl" aria-hidden="true"><div bind:this={layer}>{@html overlay}{'\n'}</div></div>
+          <div class="hl" aria-hidden="true"><div style:transform={`translate(${-scrollLeft}px, ${first * LINE_H - scrollTop}px)`}>{@html overlay}{'\n'}</div></div>
           <textarea
             bind:this={ta}
             bind:value={text}
@@ -433,7 +466,7 @@
   .ta:focus-within, .ta.drop { border-color: var(--pr); box-shadow: 0 0 0 3px var(--prs); }
   .ta .hl, .ta textarea {
     position: absolute; inset: 0; margin: 0; border: 0; padding: 10px 12px;
-    font-family: var(--f-mono); font-size: 11.5px; line-height: 1.95; letter-spacing: 0; tab-size: 4;
+    font-family: var(--f-mono); font-size: 11.5px; line-height: 22px; letter-spacing: 0; tab-size: 4;
     font-variant-ligatures: none; font-feature-settings: 'liga' 0, 'calt' 0; white-space: pre; text-align: left;
   }
   .ta .hl { overflow: hidden; color: var(--tx2); pointer-events: none; }

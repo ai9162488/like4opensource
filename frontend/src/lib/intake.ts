@@ -348,10 +348,10 @@ export function normaliseNewlines(t: string): string {
 }
 
 /** Columns of an explicit-format line (split on | or tab). */
-export function columnCount(t: string, limit = 50): number {
+export function columnCount(lines: string[], limit = 50): number {
   let n = 0;
   let seen = 0;
-  for (const raw of textLines(t)) {
+  for (const raw of lines) {
     const s = raw.trim();
     if (s === '' || s.startsWith('#')) continue;
     n = Math.max(n, s.split(/[|\t]/).length);
@@ -386,17 +386,17 @@ const ESC: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"
 export const escapeHTML = (s: string): string => s.replace(/[&<>"']/g, (c) => ESC[c]);
 
 /**
- * The paste box overlay as HTML: coloured spans where the parser found a
- * token / cookie / proxy, muted lines for the ones the preview skips.
- * Only the first `limit` lines are analysed (huge files stay fast).
+ * The paste box overlay as HTML for lines[0..] (line numbers start at
+ * first + 1): coloured spans where the parser found a token / cookie /
+ * proxy, muted lines for the ones the preview skips. The dialog passes only
+ * the lines in view, so a 5 MB paste costs the same as a short one.
  */
-export function overlayHTML(t: string, format: Format, custom: Role[], muted: Set<number>, limit = 3000): string {
-  const lines = textLines(t);
+export function overlayHTML(lines: string[], first: number, format: Format, custom: Role[], muted: Set<number>): string {
   const out: string[] = [];
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
-    if (i >= limit || muted.has(i + 1)) {
-      out.push(muted.has(i + 1) ? `<span class="k">${escapeHTML(raw)}</span>` : escapeHTML(raw));
+    if (muted.has(first + i + 1)) {
+      out.push(`<span class="k">${escapeHTML(raw)}</span>`);
       continue;
     }
     const { spans } = analyseLine(raw, format, custom);

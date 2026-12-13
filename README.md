@@ -20,6 +20,19 @@ tokens and cookies to Facebook only. like4likes receives just the account IDs yo
 
 Automating actions on Facebook can lead to restrictions on your accounts. Use it at your own risk.
 
+## Build
+
+Requirements: Go 1.24+, Node 20+, the [Wails CLI](https://wails.io) v2.10 (`go install github.com/wailsapp/wails/v2/cmd/wails@v2.10.2`)
+and the WebView2 runtime (bundled with Windows 11).
+
+```
+wails build
+```
+
+The executable is written to `build/bin/Like4LikesTool.exe`. Use `wails dev` for live development.
+
+On a fresh clone, run `wails build` (or `npm run build` in `frontend/`) before `go vet`, because `go:embed` needs `frontend/dist`.
+
 ## Built with
 
 Go and [Wails](https://wails.io).

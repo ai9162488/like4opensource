@@ -392,7 +392,7 @@ func (a *API) FetchTasks(ctx context.Context, account string, kinds []string, li
 	g := group(kind)
 	list := targets[g]
 	d.seq++
-	id := "demo-job-" + strconv.Itoa(d.seq)
+	id := "demo-task-" + strconv.Itoa(d.seq) // like4likes task_id
 	d.rewards[id] = rewards[g]
 	return []l4l.Task{{
 		JobID: id, Kind: kind, Network: "facebook", Target: list[d.rng.Intn(len(list))],

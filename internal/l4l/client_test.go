@@ -97,6 +97,62 @@ func TestFetchTasksKeepsObjectIDAndFloatReward(t *testing.T) {
 	}
 }
 
+// like4likes names a task's id task_id; older servers sent job_id. task_id
+// wins when both are present, numbers are read as text, and a task without
+// an id is dropped (it could never be reported).
+func TestFetchTasksTaskID(t *testing.T) {
+	cases := []struct {
+		name, tasks string
+		want        []string
+	}{
+		{"task_id", `[{"task_id":"t1","kind":"like"}]`, []string{"t1"}},
+		{"job_id", `[{"job_id":"j1","kind":"like"}]`, []string{"j1"}},
+		{"both", `[{"task_id":"t1","job_id":"j1","kind":"like"}]`, []string{"t1"}},
+		{"number", `[{"task_id":6720123456789012345,"kind":"like"}]`, []string{"6720123456789012345"}},
+		{"empty task_id", `[{"task_id":"","job_id":"j2","kind":"like"}]`, []string{"j2"}},
+		{"no id", `[{"kind":"like"},{"task_id":null,"kind":"like"},{"task_id":"t3","kind":"like"}]`, []string{"t3"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.WriteString(w, `{"ok":true,"tasks":`+c.tasks+`}`)
+			}))
+			defer srv.Close()
+			ts, err := New(srv.URL, "t").FetchTasks(context.Background(), "1", nil, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, x := range ts {
+				got = append(got, x.JobID)
+			}
+			if !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("ids %v want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Reports name the task with task_id (an empty id is what got 422 before).
+func TestReportSendsTaskID(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/tasks/report" {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+	if err := New(srv.URL, "t").ReportTask(context.Background(), "6720f1c3", false, true); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{"task_id": "6720f1c3", "success": false, "dead": true}
+	if !reflect.DeepEqual(body, want) {
+		t.Fatalf("body %v want %v", body, want)
+	}
+}
+
 func TestErrorCodes(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -146,7 +202,7 @@ func TestReportExpired(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var b map[string]any
 		json.NewDecoder(r.Body).Decode(&b)
-		if b["job_id"] != "j1" || b["success"] != true || b["dead"] != false {
+		if b["task_id"] != "j1" || b["success"] != true || b["dead"] != false {
 			t.Errorf("body %v", b)
 		}
 		io.WriteString(w, `{"ok":false,"error":"EXPIRED"}`)

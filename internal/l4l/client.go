@@ -155,7 +155,8 @@ func (c *Client) FetchTasks(ctx context.Context, account string, kinds []string,
 	body := map[string]any{"account": account, "kinds": kinds, "network": "facebook", "limit": limit}
 	var r struct {
 		Tasks []struct {
-			JobID    string  `json:"job_id"`
+			TaskID   taskID  `json:"task_id"` // current name
+			JobID    taskID  `json:"job_id"`  // older servers
 			Reward   float64 `json:"reward"`
 			Target   string  `json:"target"`
 			Detail   string  `json:"detail"`
@@ -174,15 +175,47 @@ func (c *Client) FetchTasks(ctx context.Context, account string, kinds []string,
 		if oid == "" {
 			oid = objectIDFromTarget(t.Target)
 		}
-		out = append(out, Task{JobID: t.JobID, Kind: t.Kind, Network: t.Network, Target: t.Target,
+		id := string(t.TaskID)
+		if id == "" {
+			id = string(t.JobID)
+		}
+		if id == "" {
+			continue // cannot be reported, so it is never performed
+		}
+		out = append(out, Task{JobID: id, Kind: t.Kind, Network: t.Network, Target: t.Target,
 			Detail: t.Detail, ObjectID: oid, OpenURL: t.OpenURL, Reward: t.Reward})
 	}
 	return out, nil
 }
 
-// ReportTask reports the outcome of one task (once per task).
+// taskID is a task id sent as a JSON string or number ("" when absent).
+type taskID string
+
+func (t *taskID) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		*t = ""
+		return nil
+	}
+	if len(b) > 0 && b[0] == '"' {
+		var s string
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		*t = taskID(strings.TrimSpace(s))
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*t = taskID(n.String())
+	return nil
+}
+
+// ReportTask reports the outcome of one task (once per task) under the
+// task_id field (older servers also accept job_id).
 func (c *Client) ReportTask(ctx context.Context, jobID string, success, dead bool) error {
-	body := map[string]any{"job_id": jobID, "success": success, "dead": dead}
+	body := map[string]any{"task_id": jobID, "success": success, "dead": dead}
 	return c.do(ctx, http.MethodPost, "/api/tasks/report", body, nil)
 }
 

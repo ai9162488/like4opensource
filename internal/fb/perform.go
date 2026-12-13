@@ -97,16 +97,13 @@ func (s *Session) Perform(ctx context.Context, kind, objectID, text string) Resu
 	case kind == kindFollow || kind == kindLikePage:
 		return s.Subscribe(ctx, objectID)
 	case isReactionKind(kind):
-		res := s.React(ctx, objectID, kind)
-		// A bare post id often needs its owner prefix ("owner_post") before
-		// the Graph reaction endpoint accepts it: resolve it and try once more.
-		// Cookie reactions always use the bare id, so this is token-only.
-		if res.Outcome == TargetGone && s.Kind == LoginToken && !strings.Contains(objectID, "_") {
-			if full, err := s.resolveStoryID(ctx, objectID); err == nil && full != objectID {
-				return s.React(ctx, full, kind)
-			}
+		if s.Kind == LoginToken && isBarePostID(objectID) && kind != "care" {
+			return s.reactBareToken(ctx, objectID, kind)
 		}
-		return res
+		// Cookie reactions build the feedback id from the bare post id
+		// anyway, so a resolved "owner_post" id would send the same request;
+		// "care" never uses the Graph id either.
+		return s.React(ctx, objectID, kind)
 	case kind == kindComment || kind == kindShare:
 		if s.Kind != LoginToken {
 			return Result{Failed, noteUnsupported}
@@ -124,6 +121,38 @@ func (s *Session) Perform(ctx context.Context, kind, objectID, text string) Resu
 		return s.RecommendPage(ctx, objectID, text)
 	}
 	return Result{Failed, noteUnsupported}
+}
+
+// reactBareToken reacts with a token on a bare post id. Graph often refuses
+// a bare id ("does not exist"); then, or when the reply is not recognised
+// at all, the "owner_post" id is resolved and the reaction tried once more
+// on it. When no composite id is found and Graph said "does not exist",
+// tokens whose Graph replies are not final still try GraphQL on the bare id.
+func (s *Session) reactBareToken(ctx context.Context, id, kind string) Result {
+	var last string
+	res := s.runAction(ctx, repeatable, func(ctx context.Context) attempt {
+		a := s.reactToken(ctx, id, kind)
+		last = ""
+		if !a.done && a.final == nil && a.err == nil {
+			last = a.body
+		}
+		return a
+	})
+	if last == "" || !(res.Outcome == TargetGone || (res.Outcome == Failed && !judged(last, s.Kind))) {
+		return res
+	}
+	full, err := s.resolveStoryID(ctx, id)
+	switch {
+	case err == nil && !isBarePostID(full):
+		return s.React(ctx, full, kind)
+	case ctx.Err() != nil:
+		return Result{Failed, "cancelled"}
+	case err != nil && netx.IsNetFailure(err):
+		return Result{NetFail, "network error"}
+	case graphSaysGone(last) && !s.trustsGraphReply():
+		return s.runAction(ctx, repeatable, func(ctx context.Context) attempt { return s.reactTokenGraphQL(ctx, id, kind) })
+	}
+	return res
 }
 
 // Subscribe follows a profile or page.
@@ -458,11 +487,11 @@ func (s *Session) clearAutomationNotice(ctx context.Context) (bool, error) {
 	)
 	switch s.Kind {
 	case LoginCookie:
-		dtsg, ferr := s.loadFormToken(ctx)
+		keys, ferr := s.loadFormKeys(ctx)
 		if ferr != nil {
 			return false, ferr
 		}
-		rep, err = s.wwwGraphQL(ctx, dtsg, noticeFriendly, noticeDocID, map[string]any{})
+		rep, err = s.wwwGraphQL(ctx, keys, noticeFriendly, noticeDocID, map[string]any{}, nil)
 	case LoginToken:
 		rep, err = s.tokenGraphQL(ctx, noticeFriendly, noticeDocID, map[string]any{})
 	default:

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -52,36 +53,70 @@ func (s *Session) cookieActor() string {
 	return s.UID
 }
 
-// wwwGraphQL posts a GraphQL document to www with the cookie.
-func (s *Session) wwwGraphQL(ctx context.Context, dtsg, friendly, docID string, vars any) (reply, error) {
+// wwwBuildKeys are page-build values a browser adds to every www GraphQL
+// form. They are tied to one Facebook build, so they are sent empty, as the
+// original forms do where they are not copied from a captured page.
+var wwwBuildKeys = []string{"__hs", "dpr", "__ccg", "__rev", "__s", "__hsi", "__dyn", "__csr", "__spin_r", "__spin_b", "__spin_t"}
+
+// wwwGraphQL posts a GraphQL document to www with the cookie. The form
+// carries the same fields as a browser request: actor, form token with its
+// lsd and jazoest, a per-session request counter, the empty build keys,
+// and the document. extra adds document-specific fields (may be nil).
+func (s *Session) wwwGraphQL(ctx context.Context, keys formKeys, friendly, docID string, vars any, extra url.Values) (reply, error) {
 	actor := s.cookieActor()
+	s.reqSeq++
 	form := url.Values{
 		"av":                       {actor},
 		"__user":                   {actor},
 		"__a":                      {"1"},
+		"__req":                    {strconv.FormatInt(int64(s.reqSeq), 36)},
 		"__comet_req":              {"15"},
-		"fb_dtsg":                  {dtsg},
+		"fb_dtsg":                  {keys.dtsg},
+		"jazoest":                  {keys.jazoest},
+		"lsd":                      {keys.lsd},
 		"fb_api_caller_class":      {"RelayModern"},
 		"fb_api_req_friendly_name": {friendly},
 		"variables":                {mustJSON(vars)},
 		"server_timestamps":        {"true"},
 		"doc_id":                   {docID},
 	}
-	return s.send(ctx, http.MethodPost, s.Hosts.WWW+"/api/graphql/", form, http.Header{"X-Fb-Friendly-Name": {friendly}})
+	for _, k := range wwwBuildKeys {
+		form.Set(k, "")
+	}
+	for k, vs := range extra {
+		form[k] = vs
+	}
+	return s.send(ctx, http.MethodPost, s.Hosts.WWW+"/api/graphql/", form, http.Header{
+		"X-Fb-Friendly-Name": {friendly},
+		"Accept":             htmlAccept["Accept"],
+		"Cache-Control":      {"no-cache"},
+		"Sec-Fetch-Site":     {"same-origin"},
+	})
 }
 
-// cookieReplyVerdict maps www markers that Judge does not know to sentinel
-// bodies: the "you are blocked" help link and checkpoint ids.
-func cookieReplyVerdict(body string) (string, bool) {
+// rejectedRequestCode is the www error for a GraphQL request Facebook
+// refused as malformed ("for (;;);{...,"error":1357054,...}"). It says
+// nothing about the login, so it is a plain failure.
+const rejectedRequestCode = `"error":1357054`
+
+// cookieReplyStop decides www replies that Judge does not know: the "you
+// are blocked" help link and checkpoint ids (as sentinel bodies), and a
+// rejected request (Failed). It returns nil when the action must look at
+// the reply itself.
+func cookieReplyStop(body string) *attempt {
 	if strings.Contains(body, blockedHelpPath) {
-		return sentinelBlocked, true
+		return &attempt{body: sentinelBlocked}
 	}
 	for _, m := range checkpointMarkers {
 		if strings.Contains(body, m) {
-			return sentinelLoggedIn, true
+			return &attempt{body: sentinelLoggedIn}
 		}
 	}
-	return "", false
+	if strings.Contains(body, rejectedRequestCode) {
+		a := finalAttempt(Failed, "request rejected by Facebook (1357054)")
+		return &a
+	}
+	return nil
 }
 
 // openWWW loads a www page with the cookie. stop is non-nil when the page
@@ -96,19 +131,19 @@ func (s *Session) openWWW(ctx context.Context, path string) (rep reply, stop *at
 		return rep, &attempt{body: noticeMarker}
 	}
 	if landedOnLogin(rep) {
-		s.formToken = ""
+		s.dropFormToken()
 		return rep, &attempt{body: sentinelLoggedIn}
 	}
 	return rep, nil
 }
 
-// formTokenFor returns the form token embedded in page, else the cached or
-// freshly loaded one.
-func (s *Session) formTokenFor(ctx context.Context, page string) (string, error) {
+// formTokenFor returns the form values embedded in page, else the cached
+// or freshly loaded ones.
+func (s *Session) formTokenFor(ctx context.Context, page string) (formKeys, error) {
 	if m := reFormInit.FindStringSubmatch(page); m != nil {
-		return m[1], nil
+		return formKeysFrom(m[1], page), nil
 	}
-	return s.loadFormToken(ctx)
+	return s.loadFormKeys(ctx)
 }
 
 // subscribeCookie follows a profile or page. A non-numeric target (user
@@ -126,7 +161,7 @@ func (s *Session) subscribeCookie(ctx context.Context, id string) attempt {
 		}
 		id, page = m[1], rep.Body
 	}
-	dtsg, err := s.formTokenFor(ctx, page)
+	keys, err := s.formTokenFor(ctx, page)
 	if err != nil {
 		return attempt{err: err}
 	}
@@ -140,12 +175,12 @@ func (s *Session) subscribeCookie(ctx context.Context, id string) attempt {
 		},
 		"scale": 1,
 	}
-	rep, err := s.wwwGraphQL(ctx, dtsg, "CometUserFollowMutation", cookieFollowDoc, vars)
+	rep, err := s.wwwGraphQL(ctx, keys, "CometUserFollowMutation", cookieFollowDoc, vars, nil)
 	if err != nil {
 		return attempt{err: err}
 	}
-	if body, ok := cookieReplyVerdict(rep.Body); ok {
-		return attempt{body: body}
+	if stop := cookieReplyStop(rep.Body); stop != nil {
+		return *stop
 	}
 	b := rep.Body
 	if (strings.Contains(b, `subscribee":{"__typename":"User"`) && strings.Contains(b, "IS_SUBSCRIBED")) ||
@@ -178,7 +213,7 @@ func (s *Session) reactCookie(ctx context.Context, id, reaction string) attempt 
 	if !reDigitsOnly.MatchString(postID) {
 		return finalAttempt(Failed, "post id is not numeric")
 	}
-	dtsg, err := s.loadFormToken(ctx)
+	keys, err := s.loadFormKeys(ctx)
 	if err != nil {
 		return attempt{err: err}
 	}
@@ -198,12 +233,12 @@ func (s *Session) reactCookie(ctx context.Context, id, reaction string) attempt 
 		"useDefaultActor": false,
 		"scale":           1,
 	}
-	rep, err := s.wwwGraphQL(ctx, dtsg, "CometUFIFeedbackReactMutation", reactDoc, vars)
+	rep, err := s.wwwGraphQL(ctx, keys, "CometUFIFeedbackReactMutation", reactDoc, vars, nil)
 	if err != nil {
 		return attempt{err: err}
 	}
-	if body, ok := cookieReplyVerdict(rep.Body); ok {
-		return attempt{body: body}
+	if stop := cookieReplyStop(rep.Body); stop != nil {
+		return *stop
 	}
 	var v struct {
 		Data struct {
@@ -222,6 +257,9 @@ func (s *Session) reactCookie(ctx context.Context, id, reaction string) attempt 
 	return attempt{body: rep.Body}
 }
 
+// joinAnalyticsTags is the analytics field the group join form carries.
+var joinAnalyticsTags = url.Values{"fb_api_analytics_tags": {`["qpl_active_flow_ids=431626709"]`}}
+
 // joinGroupCookie asks to join a group via GroupCometJoinForumMutation.
 func (s *Session) joinGroupCookie(ctx context.Context, gid string) attempt {
 	rep, stop := s.openWWW(ctx, "/groups/"+url.PathEscape(gid)+"/about")
@@ -238,7 +276,7 @@ func (s *Session) joinGroupCookie(ctx context.Context, gid string) attempt {
 		}
 		gid = m[1]
 	}
-	dtsg, err := s.formTokenFor(ctx, rep.Body)
+	keys, err := s.formTokenFor(ctx, rep.Body)
 	if err != nil {
 		return attempt{err: err}
 	}
@@ -266,12 +304,12 @@ func (s *Session) joinGroupCookie(ctx context.Context, gid string) attempt {
 		"source":                       "GROUP_MALL",
 		"renderLocation":               "group_mall",
 	}
-	rep, err = s.wwwGraphQL(ctx, dtsg, "GroupCometJoinForumMutation", cookieJoinDoc, vars)
+	rep, err = s.wwwGraphQL(ctx, keys, "GroupCometJoinForumMutation", cookieJoinDoc, vars, joinAnalyticsTags)
 	if err != nil {
 		return attempt{err: err}
 	}
-	if body, ok := cookieReplyVerdict(rep.Body); ok {
-		return attempt{body: body}
+	if stop := cookieReplyStop(rep.Body); stop != nil {
+		return *stop
 	}
 	var v struct {
 		Data struct {
@@ -303,7 +341,7 @@ func (s *Session) recommendPageCookie(ctx context.Context, pageID, text string) 
 	} else if !reDigitsOnly.MatchString(pageID) {
 		return finalAttempt(TargetGone, "page id not found")
 	}
-	dtsg, err := s.formTokenFor(ctx, rep.Body)
+	keys, err := s.formTokenFor(ctx, rep.Body)
 	if err != nil {
 		return attempt{err: err, beforeWrite: true}
 	}
@@ -345,12 +383,12 @@ func (s *Session) recommendPageCookie(ctx context.Context, pageID, text string) 
 		"isProfileReviews":                    true,
 		"checkPhotosToReelsUpsellEligibility": false,
 	}
-	rep, err = s.wwwGraphQL(ctx, dtsg, "ComposerStoryCreateMutation", cookieReviewDoc, vars)
+	rep, err = s.wwwGraphQL(ctx, keys, "ComposerStoryCreateMutation", cookieReviewDoc, vars, nil)
 	if err != nil {
 		return attempt{err: err}
 	}
-	if body, ok := cookieReplyVerdict(rep.Body); ok {
-		return attempt{body: body}
+	if stop := cookieReplyStop(rep.Body); stop != nil {
+		return *stop
 	}
 	var v struct {
 		Data struct {

@@ -148,8 +148,24 @@ func (s *Session) subscribeToken(ctx context.Context, id string) attempt {
 	return attempt{body: rep.Body}
 }
 
+// isBarePostID reports an object id without the "owner_" prefix.
+func isBarePostID(id string) bool {
+	return !strings.Contains(id, "_")
+}
+
+// graphSaysGone reports the Graph "Object with ID ... does not exist" error
+// (code 100, subcode 33 "Unsupported post request").
+func graphSaysGone(body string) bool {
+	return strings.Contains(graphErrorMessage(body), "does not exist")
+}
+
 // reactToken: Graph POST /{id}/reactions?type=, then ViewerReactionsMutation.
 // Graph has no "care" type, so care goes straight to GraphQL.
+//
+// When Graph says a bare post id does not exist, the reply is returned
+// before any GraphQL call: the caller resolves the "owner_post" id and
+// reacts again (Perform), and GraphQL would only repeat the same feedback
+// id afterwards.
 func (s *Session) reactToken(ctx context.Context, id, reaction string) attempt {
 	if reaction != "care" {
 		q := url.Values{"type": {strings.ToUpper(reaction)}}
@@ -168,14 +184,23 @@ func (s *Session) reactToken(ctx context.Context, id, reaction string) attempt {
 		if graphOK(rep.Body) {
 			return attempt{done: true}
 		}
-		if s.trustsGraphReply() {
+		switch gone := graphSaysGone(rep.Body); {
+		case gone && isBarePostID(id):
+			return attempt{body: rep.Body}
+		case gone:
 			// A composite id Graph says is gone may still work through
-			// GraphQL; everything else is final for these tokens.
-			if !(strings.Contains(graphErrorMessage(rep.Body), "does not exist") && strings.Contains(id, "_")) {
-				return attempt{body: rep.Body}
-			}
+			// GraphQL, for every token kind.
+		case s.trustsGraphReply():
+			// Everything else is final for these tokens.
+			return attempt{body: rep.Body}
 		}
 	}
+	return s.reactTokenGraphQL(ctx, id, reaction)
+}
+
+// reactTokenGraphQL reacts through ViewerReactionsMutation on the Graph host.
+// The feedback id is always built from the bare post part of id.
+func (s *Session) reactTokenGraphQL(ctx context.Context, id, reaction string) attempt {
 	vars := map[string]any{
 		"input": map[string]any{
 			"attribution_id_v2":     attribution("FeedFiltersFragment,native_newsfeed"),

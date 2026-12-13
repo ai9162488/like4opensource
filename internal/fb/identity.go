@@ -8,6 +8,7 @@ import (
 	"html"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"like4likes-tool/internal/netx"
@@ -141,7 +142,7 @@ func (s *Session) whoAmICookie(ctx context.Context) (Identity, error) {
 		return Identity{}, err
 	}
 	if landedOnLogin(rep) {
-		s.formToken = ""
+		s.dropFormToken()
 		return Identity{}, fmt.Errorf("%w: redirected to %s", ErrLoginDead, rep.URL.Path)
 	}
 	return Identity{UID: s.UID, Name: pageTitleName(rep.Body)}, nil
@@ -180,6 +181,62 @@ var (
 	reFormInit  = regexp.MustCompile(`DTSGInitialData",\[\],\{"token":"([^"]+)"`)
 )
 
+// Companion form values read from the page that carried fb_dtsg: lsd (the
+// LSD config on www pages, the hidden input on mobile pages) and jazoest
+// (hidden input; computed from fb_dtsg when the page has none).
+var (
+	reLSDInit      = regexp.MustCompile(`"LSD",\[\],\{"token":"([^"]+)"`)
+	reLSDInput     = regexp.MustCompile(`name="lsd" value="([^"]+)"`)
+	reJazoestInput = regexp.MustCompile(`name="jazoest" value="(\d+)"`)
+)
+
+// formKeys are the hidden values every www GraphQL form carries.
+type formKeys struct {
+	dtsg, lsd, jazoest string
+}
+
+// formKeysFrom pairs a form token with the lsd and jazoest of the page it
+// came from. A page without jazoest gets the browser's own checksum.
+func formKeysFrom(dtsg, page string) formKeys {
+	k := formKeys{dtsg: dtsg}
+	for _, re := range []*regexp.Regexp{reLSDInit, reLSDInput} {
+		if m := re.FindStringSubmatch(page); m != nil {
+			k.lsd = m[1]
+			break
+		}
+	}
+	if m := reJazoestInput.FindStringSubmatch(page); m != nil {
+		k.jazoest = m[1]
+	} else {
+		k.jazoest = jazoestFor(dtsg)
+	}
+	return k
+}
+
+// jazoestFor is the checksum a browser sends next to fb_dtsg: "2" followed
+// by the sum of the token's character codes.
+func jazoestFor(dtsg string) string {
+	sum := 0
+	for _, r := range dtsg {
+		sum += int(r)
+	}
+	return "2" + strconv.Itoa(sum)
+}
+
+// dropFormToken forgets the cached form values (the cookie was logged out).
+func (s *Session) dropFormToken() {
+	s.formToken = ""
+	s.form = formKeys{}
+}
+
+// loadFormKeys returns the cached form values, loading them when needed.
+func (s *Session) loadFormKeys(ctx context.Context) (formKeys, error) {
+	if _, err := s.loadFormToken(ctx); err != nil {
+		return formKeys{}, err
+	}
+	return s.form, nil
+}
+
 // formTokenDialogQuery is the OAuth dialog used as the last place to find a
 // form token. client_id is Facebook's public app id for this dialog, not a
 // secret.
@@ -190,7 +247,7 @@ var errNoFormToken = errors.New("fb: no form token found")
 
 // loadFormToken returns the cookie login's fb_dtsg form token, trying the
 // mobile help page, then the www home page, then the OAuth dialog. The token
-// is cached. Three consecutive calls that find no token mean the cookie is
+// is cached together with the lsd and jazoest of the same page (s.form). Three consecutive calls that find no token mean the cookie is
 // logged out (ErrLoginDead); transport failures are returned unchanged and
 // do not count toward that streak.
 func (s *Session) loadFormToken(ctx context.Context) (string, error) {
@@ -213,6 +270,7 @@ func (s *Session) loadFormToken(ctx context.Context) (string, error) {
 		for _, re := range st.res {
 			if m := re.FindStringSubmatch(rep.Body); m != nil {
 				s.formToken = m[1]
+				s.form = formKeysFrom(m[1], rep.Body)
 				s.formFails = 0
 				return s.formToken, nil
 			}

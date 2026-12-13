@@ -181,10 +181,22 @@ var verdictRules = []rule{
 // Judge classifies a Facebook reply body that was not recognised as a
 // success by the action itself. It never returns Done or NetFail.
 func Judge(body string, kind LoginKind) Outcome {
+	out, _ := judgeRule(body, kind)
+	return out
+}
+
+// judged reports whether a rule of the verdict table matched body (Judge's
+// Failed is otherwise only the "nothing recognised" default).
+func judged(body string, kind LoginKind) bool {
+	_, ok := judgeRule(body, kind)
+	return ok
+}
+
+func judgeRule(body string, kind LoginKind) (Outcome, bool) {
 	for _, r := range verdictRules {
 		if r.appliesTo(kind) && r.matches(body) {
-			return r.out
+			return r.out, true
 		}
 	}
-	return Failed
+	return Failed, false
 }

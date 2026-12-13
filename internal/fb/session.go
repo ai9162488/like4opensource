@@ -37,7 +37,8 @@ const defaultTimeout = 30 * time.Second
 // Session is one logged-in Facebook account.
 //
 // A Session is owned by a single worker goroutine and is not safe for
-// concurrent use (formToken / formFails are unguarded on purpose).
+// concurrent use (formToken / form / formFails / reqSeq are unguarded on
+// purpose).
 type Session struct {
 	Kind      LoginKind
 	Token     string
@@ -49,6 +50,10 @@ type Session struct {
 
 	// formToken is the cached fb_dtsg form token (cookie logins).
 	formToken string
+	// form holds formToken with the lsd and jazoest of the page it came from.
+	form formKeys
+	// reqSeq numbers www GraphQL requests (the "__req" form value).
+	reqSeq int
 	// formFails counts consecutive loadFormToken calls that found no token.
 	formFails int
 	// pause waits between action retries; nil means a real, cancellable

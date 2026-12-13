@@ -1068,8 +1068,11 @@ func TestPauseSurvivesAppRestart(t *testing.T) {
 	}
 	e.r.Start("1001")
 	waitFor(t, "the pause", func() bool { st, _ := e.status("1001"); return st.State == Paused })
-	pausedAt := e.sleeper.forUID("1001")
-	until := pausedAt[len(pausedAt)-1].start.Add(30 * time.Minute)
+	h, _ := e.store.LoadHolds()
+	until := h.Pauses["1001"].Until
+	if until.IsZero() {
+		t.Fatalf("pause not saved: %+v", h)
+	}
 	e.r.StopAll()
 	e.waitIdle()
 	e.sleeper.hook = nil

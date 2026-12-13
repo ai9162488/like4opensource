@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+
+	"like4likes-tool/internal/netx"
 )
 
 // Identity is who a session is logged in as.
@@ -63,23 +65,32 @@ func (s *Session) graphGet(ctx context.Context, rawURL string, v any) error {
 func (s *Session) whoAmIToken(ctx context.Context) (Identity, error) {
 	var me graphMe
 	q := url.Values{"metadata": {"1"}, "fields": {"id,name,metadata{type}"}}
-	if err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &me); err != nil {
+	err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &me)
+	if err != nil && (errors.Is(err, ErrLoginDead) || errors.Is(err, context.Canceled) || netx.IsNetFailure(err)) {
 		return Identity{}, err
 	}
-	if me.Name == "" || me.ID == "" {
-		return Identity{}, errors.New("fb: token reply has no id/name")
+	// A Graph version without metadata may also reject the field outright
+	// ("nonexisting field"); that, like a missing type, goes to the fallback.
+	kind := ""
+	if err == nil {
+		kind = me.Metadata.Type
 	}
-	kind := me.Metadata.Type
 	if kind == "" {
 		var cat graphMe
 		q := url.Values{"fields": {"id,name,category"}}
 		if err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &cat); err != nil {
 			return Identity{}, err
 		}
+		if me.ID == "" || me.Name == "" {
+			me.ID, me.Name = cat.ID, cat.Name
+		}
 		kind = "user"
 		if cat.Category != "" {
 			kind = "page"
 		}
+	}
+	if me.Name == "" || me.ID == "" {
+		return Identity{}, errors.New("fb: token reply has no id/name")
 	}
 	s.UID = me.ID
 	return Identity{UID: me.ID, Name: me.Name, IsPage: kind == "page"}, nil

@@ -141,6 +141,29 @@ func TestWhoAmIPage(t *testing.T) {
 	}
 }
 
+func TestWhoAmIMetadataFieldRejected(t *testing.T) {
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("metadata") == "1" {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"error":{"message":"(#100) Tried accessing nonexisting field (metadata) on node type (Page)","type":"OAuthException","code":100}}`))
+			return
+		}
+		if r.URL.Query().Get("fields") == "id,name,category" {
+			w.Write([]byte(`{"id":"200098765","name":"Corner Bakery","category":"Bakery"}`))
+			return
+		}
+		http.NotFound(w, r)
+	})
+	s := newTestSession(LoginToken, "EAAGpage", f.hosts())
+	id, err := s.WhoAmI(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != (Identity{UID: "200098765", Name: "Corner Bakery", IsPage: true}) || s.UID != "200098765" {
+		t.Fatalf("identity %+v uid %q", id, s.UID)
+	}
+}
+
 func TestWhoAmIFallbackWithoutCategoryIsUser(t *testing.T) {
 	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"id":"100055","name":"Bo Tran"}`))
@@ -162,6 +185,9 @@ func TestWhoAmIExpired(t *testing.T) {
 	_, err := s.WhoAmI(context.Background())
 	if !errors.Is(err, ErrLoginDead) {
 		t.Fatalf("want ErrLoginDead, got %v", err)
+	}
+	if n := len(f.requests()); n != 1 {
+		t.Fatalf("dead token must not try the fallback: %d requests", n)
 	}
 }
 

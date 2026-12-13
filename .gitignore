@@ -1,0 +1,22 @@
+# Build output
+build/bin/
+dist/
+*.exe
+*.syso
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/package.json.md5
+
+# Go
+*.test
+*.out
+coverage.*
+
+# Local data / editors
+.env
+*.log
+.vscode/
+.idea/
+.DS_Store

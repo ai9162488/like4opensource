@@ -8,6 +8,8 @@ package demo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -90,6 +93,42 @@ var seeds = []seed{
 
 // badProxy never answers until the user gives the account another proxy.
 const badProxy = "177.54.30.21:8080"
+
+// seedUA is the browser id of every seeded account. A login check made
+// with it is a seeded account being fixed (UpdateSecret / Re-check).
+const seedUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) demo"
+
+// pastedNames are the made-up people behind logins pasted during a demo.
+var pastedNames = []string{
+	"Ethan Brooks", "Olivia Bennett", "Noah Fischer", "Sofia Marchetti", "Liam O'Connor", "Chloe Dubois",
+	"Mateo Alvarez", "Emma Lindqvist", "Lucas Tremblay", "Isabella Rossi", "Oliver Novak", "Mia Schneider",
+	"Jacob Walsh", "Ava Kowalczyk", "Samuel Price", "Grace Nakamura", "Leo Martins", "Zoe Andersen",
+	"Henry Clarke", "Nora Haddad",
+}
+
+// pastedIdentity is the fake Facebook answer for a login pasted into
+// Add accounts: the same login always gives the same account. A cookie
+// keeps its c_user id; other logins get a 15-digit id starting 1000.
+func pastedIdentity(secret string) fb.Identity {
+	h := sha256.Sum256([]byte(secret))
+	n := binary.BigEndian.Uint64(h[:8])
+	uid := cookieUID(secret)
+	if uid == "" {
+		uid = fmt.Sprintf("1000%011d", n%100000000000)
+	}
+	return fb.Identity{UID: uid, Name: pastedNames[n%uint64(len(pastedNames))]}
+}
+
+// cookieUID returns the digits of c_user in a cookie ("" when none).
+func cookieUID(secret string) string {
+	for _, p := range strings.Split(secret, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if ok && k == "c_user" && v != "" && strings.Trim(v, "0123456789") == "" {
+			return v
+		}
+	}
+	return ""
+}
 
 // Countries of the demo proxy hosts (two-letter codes, like the real probe).
 var countries = map[string]string{
@@ -207,7 +246,7 @@ func (d *Demo) Seed(store *vault.Store, dir string) error {
 	for i, s := range seeds {
 		acc := vault.Account{
 			UID: s.uid, Name: s.name, Login: s.login, Secret: secretOf(i, s), Proxy: s.proxy,
-			UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) demo", IsPage: s.page, Enabled: true,
+			UA: seedUA, IsPage: s.page, Enabled: true,
 			State: s.state, StateNote: s.note, Kinds: nil,
 			AddedAt:   now.Add(-time.Duration(30+i*7) * time.Hour),
 			CheckedAt: now.Add(-time.Duration(2+i) * time.Minute),
@@ -396,12 +435,19 @@ func (d *Demo) identity(secret string, proxy netx.ProxySpec) (fb.Identity, error
 	return fb.Identity{UID: s.uid, Name: s.name, IsPage: s.page}, nil
 }
 
-// WhoAmI is the app's login check (import, fix, re-check).
+// WhoAmI is the app's login check (import, fix, re-check). A login the
+// demo does not know reads as a made-up account (pastedIdentity), except
+// when a seeded account is being fixed: then any pasted login works and
+// keeps that account's id.
 func (d *Demo) WhoAmI(ctx context.Context, kind fb.LoginKind, secret, ua string, proxy netx.ProxySpec) (fb.Identity, error) {
 	if err := d.pause(ctx, 300*time.Millisecond, 900*time.Millisecond); err != nil {
 		return fb.Identity{}, err
 	}
-	return d.identity(secret, proxy)
+	id, err := d.identity(secret, proxy)
+	if err == nil && id.UID == "" && ua != seedUA {
+		id = pastedIdentity(secret)
+	}
+	return id, err
 }
 
 // Probe is the fake proxy test.

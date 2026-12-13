@@ -184,6 +184,9 @@ type App struct {
 	connected bool
 	gen       int // bumped on Connect / Disconnect
 	meCancel  context.CancelFunc
+	// profileEvery is the balance refresh period (a field so tests can
+	// shorten it).
+	profileEvery time.Duration
 
 	lookups *lookupCache
 	lookSem chan struct{} // at most 8 Facebook login checks at once, app-wide
@@ -245,6 +248,8 @@ func newApp(d appDeps) *App {
 		known: map[string]string{},
 		last:  map[string]string{},
 		pend:  map[string]stateMark{},
+
+		profileEvery: profileEvery,
 	}
 	a.base, a.stopBase = context.WithCancel(context.Background())
 	a.lookups = newLookupCache(d.Now)
@@ -530,7 +535,7 @@ func (a *App) startProfileRefresh(now bool) {
 	gen := a.gen
 	a.profMu.Unlock()
 	go func() {
-		t := time.NewTicker(profileEvery)
+		t := time.NewTicker(a.profileEvery)
 		defer t.Stop()
 		if now {
 			a.refreshProfile(ctx, gen)
@@ -685,9 +690,12 @@ func (a *App) views() ([]AccountView, vault.DayStats, bool) {
 func (a *App) viewLocked(acc vault.Account, st engine.AccountStatus, hasStatus bool, ds vault.DayStats) AccountView {
 	v := AccountView{
 		UID: acc.UID, Name: acc.Name, Login: string(acc.Login), Secret: vault.Mask(acc.Secret),
-		IsPage: acc.IsPage, Enabled: acc.Enabled, Kinds: acc.Kinds, DailyCap: acc.DailyCap,
+		IsPage: acc.IsPage, Enabled: acc.Enabled, Kinds: []string{}, DailyCap: acc.DailyCap,
 		AddedAt: acc.AddedAt, CheckedAt: acc.CheckedAt, Unverified: isPlaceholder(acc.UID),
 		EarnedToday: ds.ByUID[acc.UID], JobsToday: ds.JobsByUID[acc.UID],
+	}
+	if acc.Kinds != nil {
+		v.Kinds = acc.Kinds
 	}
 	v.ProxyLabel, v.HasProxy = proxyLabel(acc.Proxy)
 	if hasStatus && active(st) {
@@ -1078,8 +1086,16 @@ func (a *App) InstallUpdate() error {
 	if err != nil {
 		return err
 	}
+	var wasLive []string
+	for uid := range a.liveSet() {
+		wasLive = append(wasLive, uid)
+	}
 	a.drain()
 	if err := a.d.RunInstaller(path); err != nil {
+		// No update after all: carry on where the user was.
+		if len(wasLive) > 0 && a.isConnected() {
+			a.eng.Start(wasLive...)
+		}
 		return err
 	}
 	a.QuitNow()

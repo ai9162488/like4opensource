@@ -91,14 +91,36 @@ func (r *fakeRunner) startedUIDs() []string {
 }
 
 type fakeAPI struct {
-	mu    sync.Mutex
-	added [][]string
-	res   l4l.AddResult
-	err   error
-	me    l4l.Profile
+	mu      sync.Mutex
+	added   [][]string
+	res     l4l.AddResult
+	err     error
+	me      l4l.Profile
+	meErr   error
+	meCalls int
 }
 
-func (f *fakeAPI) Me(context.Context) (l4l.Profile, error) { return f.me, nil }
+func (f *fakeAPI) Me(context.Context) (l4l.Profile, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.meCalls++
+	if f.meErr != nil {
+		return l4l.Profile{}, f.meErr
+	}
+	return f.me, nil
+}
+
+func (f *fakeAPI) setMe(p l4l.Profile, err error) {
+	f.mu.Lock()
+	f.me, f.meErr = p, err
+	f.mu.Unlock()
+}
+
+func (f *fakeAPI) calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.meCalls
+}
 
 func (f *fakeAPI) FetchTasks(context.Context, string, []string, int) ([]l4l.Task, error) {
 	return nil, &l4l.APIError{Code: l4l.CodeEmpty}
@@ -745,4 +767,143 @@ func TestInstallUpdateStopsAccountsBeforeInstaller(t *testing.T) {
 	if strings.Join(order, " ") != "download(stopAll=0) install(stopAll=1)" || h.ui.quits != 1 || !h.app.quitting.Load() {
 		t.Errorf("order %v quits %d", order, h.ui.quits)
 	}
+}
+
+func TestEmptyProxyListNeverFallsBackToDirect(t *testing.T) {
+	h := newHarness(t)
+	h.who.ids[tok(1)] = fb.Identity{UID: "100090000000001"}
+	h.who.ids[tok(2)] = fb.Identity{UID: "100090000000002"}
+	text := tok(1) + "\n" + tok(2) + "|9.9.9.9:9000"
+	lines := h.app.PreviewImport(text, "auto", nil, proxyModeList, "# none yet\n\n")
+	if lines[0].Err != errEmptyList || lines[0].Result != "" {
+		t.Errorf("line 1 = %+v", lines[0])
+	}
+	if lines[1].Err != "" || lines[1].Result != resultReady {
+		t.Errorf("line 2 (own proxy) = %+v", lines[1])
+	}
+	if _, err := h.app.AddImported(text, "auto", nil, proxyModeList, ""); err == nil || err.Error() != errEmptyList {
+		t.Errorf("AddImported err = %v", err)
+	}
+	// Same with "line" mode and the list fallback.
+	set := h.app.currentSettings()
+	set.ProxyFallback = proxyFallbackList
+	if err := h.app.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.app.AddImported(text, "auto", nil, proxyModeLine, ""); err == nil {
+		t.Error("line mode with list fallback added accounts without a proxy")
+	}
+	if n := len(h.accounts(t)); n != 0 {
+		t.Errorf("%d accounts saved", n)
+	}
+}
+
+func TestAccountViewKindsNeverNull(t *testing.T) {
+	h := newHarness(t)
+	h.save(t, vault.Account{UID: "1001", Login: fb.LoginToken, Secret: tok(1), Enabled: true})
+	b, err := json.Marshal(h.app.State().Accounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"kinds":[]`) {
+		t.Errorf("kinds not an empty list: %s", b)
+	}
+}
+
+func TestInstallerFailureRestartsAccounts(t *testing.T) {
+	h := newHarness(t)
+	h.save(t, vault.Account{UID: "1001", Login: fb.LoginToken, Secret: tok(1), Enabled: true})
+	h.eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Waiting})
+	h.app.d.CheckUpdate = func(context.Context) (*selfupdate.Release, error) {
+		return &selfupdate.Release{Version: "0.2.0"}, nil
+	}
+	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release) (string, error) { return "setup.exe", nil }
+	h.app.d.RunInstaller = func(string) error { return errors.New("blocked") }
+	if _, err := h.app.CheckUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.app.InstallUpdate(); err == nil {
+		t.Fatal("installer error lost")
+	}
+	if h.eng.stopAll != 1 || strings.Join(h.eng.startedUIDs(), ",") != "1001" {
+		t.Errorf("stopAll %d started %v", h.eng.stopAll, h.eng.startedUIDs())
+	}
+	if h.ui.quits != 0 || h.app.quitting.Load() {
+		t.Error("quit after a failed install")
+	}
+}
+
+func TestConnectFailureKeepsOldToken(t *testing.T) {
+	h := newHarness(t)
+	h.api.setMe(l4l.Profile{}, &l4l.APIError{Code: l4l.CodeDenied, HTTP: 403})
+	_, err := h.app.Connect("l4l_bad_token_000000")
+	if err == nil || !strings.Contains(err.Error(), "did not accept") {
+		t.Errorf("Connect err = %v", err)
+	}
+	if s, _ := h.store.LoadSettings(); s.APIToken != "l4l_test_token_0123456789" {
+		t.Errorf("saved token %q", s.APIToken)
+	}
+	if st := h.app.State(); !st.Connected || h.app.currentSettings().APIToken != "l4l_test_token_0123456789" {
+		t.Error("old connection lost")
+	}
+}
+
+func TestDeniedShowsInGlobal(t *testing.T) {
+	h := newHarness(t)
+	h.app.emitStatus()
+	h.eng.mu.Lock()
+	h.eng.block = l4l.CodeDenied
+	h.eng.mu.Unlock()
+	h.app.emitStatus()
+	g := h.ui.named(eventGlobal)
+	if len(g) != 2 || g[0].(GlobalView).GlobalBlock != "" || g[1].(GlobalView).GlobalBlock != l4l.CodeDenied {
+		t.Errorf("global events %+v", g)
+	}
+	if h.app.State().GlobalBlock != l4l.CodeDenied {
+		t.Error("State misses the block")
+	}
+}
+
+// waitCalls waits until Me was called more than n times.
+func waitCalls(t *testing.T, api *fakeAPI, n int) int {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for api.calls() <= n {
+		if time.Now().After(deadline) {
+			t.Fatalf("Me not called again (calls %d)", api.calls())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return api.calls()
+}
+
+// assertQuiet checks that Me is not called any more.
+func assertQuiet(t *testing.T, api *fakeAPI) {
+	t.Helper()
+	time.Sleep(30 * time.Millisecond) // let a tick in flight finish
+	n := api.calls()
+	time.Sleep(100 * time.Millisecond)
+	if api.calls() != n {
+		t.Errorf("profile refresh still running: %d -> %d calls", n, api.calls())
+	}
+}
+
+func TestProfileRefreshStopsOnDisconnect(t *testing.T) {
+	h := newHarness(t)
+	h.app.profileEvery = 5 * time.Millisecond
+	if _, err := h.app.Connect("l4l_new_token_abcdef"); err != nil {
+		t.Fatal(err)
+	}
+	waitCalls(t, h.api, waitCalls(t, h.api, 1))
+	h.app.Disconnect()
+	assertQuiet(t, h.api)
+}
+
+func TestProfileRefreshStopsOnShutdown(t *testing.T) {
+	h := newHarness(t)
+	h.app.profileEvery = 5 * time.Millisecond
+	h.app.startup(context.Background()) // saved token: refresh starts
+	waitCalls(t, h.api, waitCalls(t, h.api, 0))
+	h.app.shutdown(context.Background())
+	assertQuiet(t, h.api)
 }

@@ -36,6 +36,8 @@ const (
 	resultAdded   = "Added"
 )
 
+const errEmptyList = "The proxy list is empty."
+
 const errProxyText = "The proxy is not valid. Use host:port, host:port:user:pass or http://host:port."
 
 // placeholderPrefix marks an account whose Facebook id could not be read
@@ -172,7 +174,11 @@ func (a *App) planImport(text, format string, custom []string, mode, list string
 		case mode == proxyModeNone:
 		case l.Proxy != "":
 			it.proxy = l.Proxy
-		case useList && len(listed) > 0:
+		case useList && len(listed) == 0:
+			// Never fall back to this computer's internet silently: that
+			// would show the user's own IP to Facebook.
+			it.proxyErr = errEmptyList
+		case useList:
 			e := listed[next%len(listed)]
 			next++
 			it.proxy, it.proxyErr = e.spec, e.err
@@ -336,6 +342,11 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 	items, err := a.planImport(text, format, custom, proxyMode, proxyList)
 	if err != nil {
 		return AddSummary{}, err
+	}
+	for _, it := range items {
+		if it.proxyErr == errEmptyList {
+			return AddSummary{}, errors.New(errEmptyList)
+		}
 	}
 	sum := AddSummary{Invalid: []string{}, Lines: make([]PreviewLine, 0, len(items))}
 	now := a.d.Now()

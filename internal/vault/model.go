@@ -60,6 +60,21 @@ type DayStats struct {
 	JobsByUID map[string]int     `json:"jobsByUid"`
 }
 
+// Holds are the engine's per-account limits that must survive a restart.
+// Times are wall clock.
+type Holds struct {
+	// Blocks: uid -> job type -> blocked until (Facebook limited the type).
+	Blocks map[string]map[string]time.Time `json:"blocks"`
+	// Pauses: uid -> pause (after repeated failures).
+	Pauses map[string]Pause `json:"pauses"`
+}
+
+// Pause keeps an account from fetching tasks until Until.
+type Pause struct {
+	Until time.Time `json:"until"`
+	Note  string    `json:"note"`
+}
+
 // Mask keeps only the first 6 characters of a secret so it is safe to log or
 // show. Secrets shorter than 7 characters keep only their first character.
 func Mask(secret string) string {

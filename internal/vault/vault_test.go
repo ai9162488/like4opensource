@@ -197,3 +197,28 @@ func must(t *testing.T, err error) {
 }
 
 func near(a, b float64) bool { d := a - b; return d < 1e-9 && d > -1e-9 }
+
+func TestHoldsRoundTrip(t *testing.T) {
+	s := open(t)
+	h, err := s.LoadHolds()
+	if err != nil || h.Blocks == nil || h.Pauses == nil || len(h.Blocks)+len(h.Pauses) != 0 {
+		t.Fatalf("empty holds = %+v, %v", h, err)
+	}
+	until := time.Date(2026, 12, 13, 16, 0, 0, 0, time.UTC)
+	h.Blocks["1001"] = map[string]time.Time{"love": until}
+	h.Pauses["1002"] = Pause{Until: until, Note: "Paused"}
+	if err := s.SaveHolds(h); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadHolds()
+	if err != nil || !got.Blocks["1001"]["love"].Equal(until) || !got.Pauses["1002"].Until.Equal(until) || got.Pauses["1002"].Note != "Paused" {
+		t.Fatalf("holds = %+v, %v", got, err)
+	}
+	// A corrupt file reads as no holds.
+	if err := os.WriteFile(filepath.Join(s.dir, "holds.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.LoadHolds(); err != nil || len(got.Blocks)+len(got.Pauses) != 0 {
+		t.Fatalf("corrupt holds = %+v, %v", got, err)
+	}
+}

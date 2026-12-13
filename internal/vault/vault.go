@@ -129,6 +129,28 @@ func (s *Store) SaveAccounts(accs []Account) error {
 	return s.writeJSON("accounts.json", accs)
 }
 
+// LoadHolds returns the saved engine holds (empty maps when none or corrupt).
+func (s *Store) LoadHolds() (Holds, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var h Holds
+	_, err := s.readJSON("holds.json", &h)
+	if h.Blocks == nil {
+		h.Blocks = map[string]map[string]time.Time{}
+	}
+	if h.Pauses == nil {
+		h.Pauses = map[string]Pause{}
+	}
+	return h, err
+}
+
+// SaveHolds writes the engine holds atomically.
+func (s *Store) SaveHolds(h Holds) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeJSON("holds.json", h)
+}
+
 // AddEarning records one finished task into the stats of the given local day
 // (YYYY-MM-DD). outcome is done, failed or skipped; only done adds money.
 func (s *Store) AddEarning(day, uid string, amount float64, outcome string) error {
@@ -247,9 +269,38 @@ func (s *Store) writeJSON(rel string, v any) error {
 		os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameRetry(tmp, path); err != nil {
 		os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+// Rename retry: on Windows a virus scanner or indexer may hold the target
+// open for a moment, which makes the rename fail with access denied or a
+// sharing violation.
+const (
+	renameTries = 10
+	renameWait  = 50 * time.Millisecond
+)
+
+var (
+	// renameFile and renameSleep are replaced in tests.
+	renameFile  = os.Rename
+	renameSleep = time.Sleep
+)
+
+// renameRetry renames, retrying up to renameTries times while the error is
+// a transient lock (see renameBusy).
+func renameRetry(from, to string) error {
+	var err error
+	for i := 0; i < renameTries; i++ {
+		if i > 0 {
+			renameSleep(renameWait)
+		}
+		if err = renameFile(from, to); err == nil || !renameBusy(err) {
+			return err
+		}
+	}
+	return err
 }

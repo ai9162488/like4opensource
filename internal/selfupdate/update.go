@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -256,10 +255,21 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 	return final, nil
 }
 
-// RunInstaller starts the installer silently and returns without waiting.
-// The caller should quit the app afterwards.
-func RunInstaller(installerPath string) error {
-	cmd := exec.Command(installerPath, "/S")
+// InstallerArgs are the installer's arguments: silent, into dir. NSIS
+// wants /D= last and unquoted, even when the path has spaces.
+func InstallerArgs(dir string) string {
+	return "/S /D=" + filepath.Clean(dir)
+}
+
+// RunInstaller starts the installer silently into dir (the folder of the
+// running app) as a detached process and returns without waiting. The
+// installer waits until the app has exited before it replaces the files,
+// then starts the new version; the caller quits the app right after.
+func RunInstaller(installerPath, dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return errors.New("selfupdate: no install folder")
+	}
+	cmd := installerCommand(installerPath, dir)
 	if err := cmd.Start(); err != nil {
 		return err
 	}

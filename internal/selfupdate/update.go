@@ -164,11 +164,12 @@ func safeName(name string) bool {
 			return false
 		}
 	}
-	stem := strings.ToUpper(name[:strings.IndexByte(name, '.')])
-	if deviceNames[stem] {
+	stem := strings.TrimRight(strings.ToUpper(name[:strings.IndexByte(name, '.')]), " .")
+	if stem == "" || deviceNames[stem] {
 		return false
 	}
-	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '0' && stem[3] <= '9' {
+	if r := []rune(stem); len(r) == 4 && (string(r[:3]) == "COM" || string(r[:3]) == "LPT") &&
+		(r[3] >= '0' && r[3] <= '9' || r[3] == '\u00b9' || r[3] == '\u00b2' || r[3] == '\u00b3') {
 		return false
 	}
 	return true
@@ -186,6 +187,9 @@ func fileName(u *url.URL, version string) string {
 func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 	if rel == nil {
 		return "", errors.New("selfupdate: nil release")
+	}
+	if _, ok := parseVersion(rel.Version); !ok {
+		return "", errors.New("selfupdate: invalid release version")
 	}
 	u, err := url.Parse(rel.URL)
 	if err != nil {

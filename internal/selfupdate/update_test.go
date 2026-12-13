@@ -205,6 +205,12 @@ func TestFileName(t *testing.T) {
 		"https://h/COM1.exe":             "Like4LikesTool-setup-1.2.0.exe",
 		"https://h/lpt9.EXE":             "Like4LikesTool-setup-1.2.0.exe",
 		"https://h/..%5Cx.exe":           "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/nul%20.exe":           "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/com0.exe":             "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/LPT0.exe":             "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/COM%C2%B9.exe":        "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/lpt%C2%B2.exe":        "Like4LikesTool-setup-1.2.0.exe",
+		"https://h/con..exe":             "Like4LikesTool-setup-1.2.0.exe",
 		"https://h/":                     "Like4LikesTool-setup-1.2.0.exe",
 	} {
 		u, _ := url.Parse(raw)
@@ -232,5 +238,20 @@ func TestDownloadChunkedOversize(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
 		t.Fatal("files left")
+	}
+}
+
+func TestDownloadRejectsBadVersion(t *testing.T) {
+	hit := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hit = true }))
+	defer srv.Close()
+	for _, v := range []string{"1.2.0\\..\\x", "../1.2.0", "", "1.2", "x"} {
+		rel := &Release{Version: v, URL: srv.URL + "/", SHA256: sum(nil)}
+		if _, err := Download(context.Background(), rel, t.TempDir()); err == nil {
+			t.Fatalf("version %q must be rejected", v)
+		}
+	}
+	if hit {
+		t.Fatal("no request expected")
 	}
 }

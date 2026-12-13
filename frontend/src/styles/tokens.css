@@ -1,0 +1,34 @@
+/* Design tokens, copied from the approved mockup (.win = dark, .win.lt = light). */
+:root {
+  --f-display: 'Sora', system-ui, sans-serif;
+  --f-body: 'Inter', system-ui, sans-serif;
+  --f-mono: 'JetBrains Mono', ui-monospace, Consolas, monospace;
+}
+
+:root[data-theme='dark'] {
+  --bg: #0a0b1e; --s1: #12142e; --s2: #191c3a; --s3: #0e1026; --ln: #262b52; --ln2: #3b4175;
+  --tx: #edeeff; --tx2: #c9cbef; --mu: #9fa2cc;
+  --pr: #7656ff; --pr2: #6b4bf4; --prt: #a993ff; --prs: rgba(124, 92, 255, .16);
+  --cy: #37e5ff; --cys: rgba(55, 229, 255, .12);
+  --ok: #46e8a0; --oks: rgba(70, 232, 160, .12);
+  --wa: #ffc857; --was: rgba(255, 200, 87, .12);
+  --da: #ff6b80; --das: rgba(255, 107, 128, .13);
+  --grid: rgba(124, 92, 255, .05);
+  --knob: #ffffff;
+  --veil: rgba(5, 6, 18, .55);
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --bg: #f6f5fd; --s1: #ffffff; --s2: #f2f0fc; --s3: #ebe8f8; --ln: #e4e1f4; --ln2: #c8c2e8;
+  --tx: #14132b; --tx2: #37355c; --mu: #5c5a82;
+  --pr: #6a4cf0; --pr2: #5b3de0; --prt: #5a3be0; --prs: rgba(106, 76, 240, .10);
+  --cy: #0e7490; --cys: rgba(14, 116, 144, .10);
+  --ok: #0b6a44; --oks: #e3f7ee;
+  --wa: #7a4300; --was: #fff3dc;
+  --da: #a8213b; --das: #fde8ec;
+  --grid: rgba(76, 62, 170, .045);
+  --knob: #ffffff;
+  --veil: rgba(20, 19, 43, .38);
+  color-scheme: light;
+}

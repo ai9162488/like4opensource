@@ -1,0 +1,80 @@
+// Typed wrappers over the Go bindings (wailsjs/go/main/App) and the Wails runtime.
+// Every Go error rejects with a plain English sentence; errText turns any
+// rejection into a string the UI can show.
+import * as App from '../../wailsjs/go/main/App';
+import { BrowserOpenURL, EventsOn } from '../../wailsjs/runtime/runtime';
+import type { feed, l4l, main, netx, selfupdate, vault } from '../../wailsjs/go/models';
+
+export type Profile = l4l.Profile;
+export type Settings = vault.Settings;
+export type DayStats = vault.DayStats;
+export type AccountView = main.AccountView;
+export type UIState = main.UIState;
+export type FeedEvent = feed.Event;
+export type PreviewLine = main.PreviewLine;
+export type AddSummary = main.AddSummary;
+export type ProbeResult = netx.ProbeResult;
+export type Release = selfupdate.Release;
+
+/** Payload of the "global" event. */
+export interface GlobalView {
+  connected: boolean;
+  profile: Profile;
+  globalBlock: string;
+  blockUntil: string;
+  running: boolean;
+  today: DayStats;
+}
+
+export const SIGNUP_URL = 'https://web.like4likes.com/register';
+export const API_DOCS_URL = 'https://web.like4likes.com/api-docs';
+
+/** Turns a rejected binding call into a message for the user. */
+export function errText(e: unknown): string {
+  if (typeof e === 'string' && e.trim()) return e.trim();
+  if (e instanceof Error && e.message) return e.message;
+  return 'Something went wrong. Please try again.';
+}
+
+export const api = {
+  state: (): Promise<UIState> => App.State(),
+  connect: (token: string): Promise<Profile> => App.Connect(token),
+  disconnect: (): Promise<void> => App.Disconnect(),
+  profile: (): Promise<Profile> => App.Profile(),
+
+  runAll: (): Promise<void> => App.RunAll(),
+  stopAll: (): Promise<void> => App.StopAll(),
+  startAccounts: (uids: string[]): Promise<void> => App.StartAccounts(uids),
+  stopAccounts: (uids: string[]): Promise<void> => App.StopAccounts(uids),
+  removeAccounts: (uids: string[]): Promise<void> => App.RemoveAccounts(uids),
+  recheckAccounts: (uids: string[]): Promise<void> => App.RecheckAccounts(uids),
+  setProxy: (uids: string[], mode: 'rotate' | 'same' | 'remove', list: string): Promise<void> =>
+    App.SetProxy(uids, mode, list),
+  checkProxy: (proxy: string): Promise<ProbeResult> => App.CheckProxy(proxy),
+  updateSecret: (uid: string, secret: string): Promise<void> => App.UpdateSecret(uid, secret),
+  setAccountKinds: (uids: string[], kinds: string[]): Promise<void> => App.SetAccountKinds(uids, kinds),
+
+  previewImport: (text: string, format: string, custom: string[], proxyMode: string, proxyList: string): Promise<PreviewLine[]> =>
+    App.PreviewImport(text, format, custom, proxyMode, proxyList),
+  addImported: (text: string, format: string, custom: string[], proxyMode: string, proxyList: string): Promise<AddSummary> =>
+    App.AddImported(text, format, custom, proxyMode, proxyList),
+
+  /** Always pass the full settings object: missing fields would be saved as zero. */
+  saveSettings: (s: Settings): Promise<void> => App.SaveSettings(s),
+
+  checkUpdate: (): Promise<Release | null> => App.CheckUpdate(),
+  installUpdate: (): Promise<void> => App.InstallUpdate(),
+
+  minimise: (): Promise<void> => App.Minimise(),
+  toggleMaximise: (): Promise<void> => App.ToggleMaximise(),
+  quit: (): Promise<void> => App.Quit(),
+  quitNow: (): Promise<void> => App.QuitNow(),
+};
+
+export function openURL(url: string): void {
+  BrowserOpenURL(url);
+}
+
+export function onEvent<T = unknown>(name: 'feed' | 'status' | 'global' | 'confirm-quit', cb: (data: T) => void): () => void {
+  return EventsOn(name, cb);
+}

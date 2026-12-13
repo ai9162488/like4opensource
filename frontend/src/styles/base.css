@@ -1,0 +1,48 @@
+/* Base styles: what the mockup window inherits (Inter 13px, line-height 1.5). */
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body, #app { height: 100%; margin: 0; }
+
+body {
+  background: var(--bg);
+  color: var(--tx);
+  font-family: var(--f-body);
+  font-size: 13px;
+  line-height: 1.5;
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+}
+button:disabled { cursor: default; }
+
+input { font: inherit; color: inherit; user-select: text; }
+
+:focus-visible { outline: 2px solid var(--pr); outline-offset: 2px; }
+
+/* Shared pieces used by several components. */
+.lbl { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--mu); }
+.sp { flex: 1; }
+
+/* Main action button (Run all, Continue). */
+.run {
+  height: 54px; border-radius: 12px; border: 0;
+  font-family: var(--f-display); font-size: 16px; font-weight: 600; color: #fff;
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  background: linear-gradient(180deg, #7656ff, #6244ea);
+  box-shadow: 0 12px 28px -12px rgba(118, 86, 255, .8);
+  cursor: pointer;
+}
+.run.stop { background: var(--s1); color: var(--da); border: 1.5px solid var(--da); box-shadow: none; }
+.run:disabled { opacity: .55; }
+
+.scroll-thin { scrollbar-width: thin; scrollbar-color: var(--ln2) transparent; }

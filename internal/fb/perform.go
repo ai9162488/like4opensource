@@ -219,8 +219,15 @@ const (
 	publishing
 )
 
+// preSendOps are net.OpError operations that fail before any byte of the
+// request reaches Facebook: dialing it, dialing or handshaking with an HTTP
+// proxy ("proxyconnect"), or with a SOCKS5 proxy ("socks connect").
+var preSendOps = map[string]bool{"dial": true, "proxyconnect": true, "socks connect": true}
+
 // failedBeforeSend reports transport errors that prove the request never
-// reached Facebook: proxy CONNECT refusal, dial failure, DNS failure.
+// reached Facebook: proxy CONNECT refusal, DNS failure, or a pre-send
+// OpError anywhere in the chain (proxy errors wrap the inner dial error, so
+// the whole chain is walked, not just the first OpError).
 func failedBeforeSend(err error) bool {
 	var pe *netx.ProxyError
 	if errors.As(err, &pe) {
@@ -230,8 +237,12 @@ func failedBeforeSend(err error) bool {
 	if errors.As(err, &dns) {
 		return true
 	}
-	var op *net.OpError
-	return errors.As(err, &op) && op.Op == "dial"
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if op, ok := e.(*net.OpError); ok && preSendOps[op.Op] {
+			return true
+		}
+	}
+	return false
 }
 
 func finalAttempt(out Outcome, note string) attempt {
@@ -362,8 +373,9 @@ var (
 // resolveStoryID turns a bare post id into "owner_post": first from the
 // group-post address the post redirects to (fetched without the login),
 // then from Graph id/from for tokens, and finally, when the session holds a
-// cookie and Graph lacks permission (or is not usable), from the address as
-// seen by that cookie. www requests never carry the OAuth header.
+// cookie, from the address as seen by that cookie: for cookie logins always
+// (they cannot use Graph), for token logins only when Graph answered
+// "Insufficient permission". www requests never carry the OAuth header.
 func (s *Session) resolveStoryID(ctx context.Context, id string) (string, error) {
 	bare := &Session{HTTP: s.HTTP, UserAgent: s.UserAgent, Hosts: s.Hosts}
 	full, err := bare.groupPostID(ctx, id)

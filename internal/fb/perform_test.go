@@ -847,6 +847,10 @@ func TestFailedBeforeSend(t *testing.T) {
 		{&netx.ProxyError{Status: 407}, true},
 		{&url.Error{Op: "Post", URL: "x", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}, true},
 		{&net.DNSError{Err: "no such host", Name: "x"}, true},
+		{&url.Error{Op: "Post", URL: "x", Err: &net.OpError{Op: "proxyconnect", Err: &net.OpError{Op: "dial", Err: errors.New("refused")}}}, true},
+		{&net.OpError{Op: "proxyconnect", Err: errors.New("timeout")}, true},
+		{&net.OpError{Op: "socks connect", Err: errors.New("general failure")}, true},
+		{&net.OpError{Op: "read", Err: &net.OpError{Op: "write", Err: errors.New("reset")}}, false},
 		{&net.OpError{Op: "read", Err: errors.New("reset")}, false},
 		{io.EOF, false},
 		{context.DeadlineExceeded, false},
@@ -972,5 +976,38 @@ func TestResolveStoryIDNeverSendsTokenToWWW(t *testing.T) {
 	}
 	if cookieLookups != 1 {
 		t.Fatalf("cookie lookups %d", cookieLookups)
+	}
+}
+
+// closedPort returns a local port with nothing listening on it.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	l.Close()
+	return port
+}
+
+func TestPublishingRetriedWhenProxyRefuses(t *testing.T) {
+	for _, scheme := range []string{"http", "socks5"} {
+		t.Run(scheme, func(t *testing.T) {
+			f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+				t.Errorf("request reached Facebook: %s", r.URL.Path)
+			})
+			hc := netx.NewClient(netx.ProxySpec{Scheme: scheme, Host: "127.0.0.1", Port: closedPort(t)}, 5*time.Second)
+			ct := &countingTransport{next: hc.Transport}
+			hc.Transport = ct
+			s := actionSession(LoginToken, trustedTestToken, f.hosts())
+			s.HTTP = hc
+			if got := s.Perform(context.Background(), "commentfb", "123_456", "hello"); got.Outcome != NetFail {
+				t.Fatalf("%+v", got)
+			}
+			if n := ct.n.Load(); n != 3 {
+				t.Fatalf("%d attempts", n)
+			}
+		})
 	}
 }

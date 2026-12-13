@@ -16,6 +16,8 @@
   export let selected: number | null = null;
   export let busy = false;
   export let hasText = false;
+  /** The text changed since this preview: Skip would hit the wrong line. */
+  export let stale = false;
 
   const dispatch = createEventDispatcher<{ skip: number }>();
 
@@ -90,7 +92,7 @@
   <div class="fixbox" class:warn={lineKind(open) === 'warn'} role="status">
     <b>Line {open.no}:</b>
     {#each fixText(open) as p}{#if p.code}<code>{p.text}</code>{:else}{p.text}{/if}{/each}
-    <button class="lnk" on:click={() => open && dispatch('skip', open.no)}>Skip this line</button>
+    <button class="lnk" disabled={stale} title={stale ? 'Wait for the preview to catch up' : undefined} on:click={() => open && !stale && dispatch('skip', open.no)}>Skip this line</button>
   </div>
 {/if}
 
@@ -135,5 +137,6 @@
   .fixbox.warn { border-color: color-mix(in srgb, var(--wa) 45%, var(--ln)); }
   .fixbox code { font-family: var(--f-mono); font-size: 11px; padding: 1px 5px; border-radius: 5px; background: var(--s2); }
   .lnk { color: var(--prt); font-weight: 600; font-size: 12px; white-space: nowrap; }
-  .lnk:hover { text-decoration: underline; }
+  .lnk:hover:not(:disabled) { text-decoration: underline; }
+  .lnk:disabled { opacity: .45; }
 </style>

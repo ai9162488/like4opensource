@@ -54,6 +54,7 @@
   {#each ROWS as r (r.id)}
     <div
       class="fo"
+      class:custom={r.id === 'custom'}
       class:on={format === r.id}
       role="radio"
       aria-checked={format === r.id}
@@ -104,10 +105,12 @@
   }
   .fo span { color: var(--mu); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-family: var(--f-body); }
   .fo span.mono { font-family: var(--f-mono); }
-  .roles { display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
-  .roles::-webkit-scrollbar { display: none; }
+  /* Every column's role stays visible: the selects wrap onto more lines, never scroll. */
+  .fo .roles { display: flex; flex-wrap: wrap; gap: 3px 4px; overflow: visible; white-space: normal; padding: 1px 0; }
+  .fo.custom.on { align-items: start; }
+  .fo.custom.on > i, .fo.custom.on > b { margin-top: 3px; }
   .role {
-    appearance: none; -webkit-appearance: none; flex: none; height: 20px; padding: 0 16px 0 6px; border-radius: 5px; border: 1px solid var(--ln2);
+    appearance: none; -webkit-appearance: none; flex: none; height: 20px; padding: 0 15px 0 5px; border-radius: 5px; border: 1px solid var(--ln2);
     background: var(--s1) no-repeat right 4px center / 8px 5px; color: var(--tx); font-family: var(--f-mono); font-size: 11px; cursor: pointer;
     background-image: linear-gradient(45deg, transparent 50%, var(--mu) 50%), linear-gradient(-45deg, transparent 50%, var(--mu) 50%);
     background-size: 4px 4px, 4px 4px; background-position: right 8px center, right 4px center;

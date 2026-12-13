@@ -152,12 +152,20 @@
   $: canAdd = addN > 0 && !dirty && !busy && !adding && !dialogErr && !listEmpty;
 
   // ---- text edits ----
-  function append(t: string): void {
+  /** Adds file text to the paste box; false when the box would pass 5 MB. */
+  function append(t: string): boolean {
     const add = normaliseNewlines(t).replace(/\n+$/, '');
-    if (add === '') return;
+    if (add === '') return true;
+    if (utf8Size(text) + utf8Size(add) + 1 > MAX_FILE) {
+      fileErr = 'The list would be larger than 5 MB. Add the accounts in smaller parts.';
+      return false;
+    }
     text = text === '' ? add : `${text.replace(/\n*$/, '')}\n${add}`;
     tick().then(() => ta?.focus());
+    return true;
   }
+
+  const utf8Size = (s: string): number => new Blob([s]).size;
 
   // The open fix box belongs to a line of text, not to a number: lines move
   // when the text above them changes.
@@ -228,7 +236,7 @@
       try {
         const t = decode(await f.arrayBuffer());
         if (t === null) fileErr = `${f.name} is not a text file.`;
-        else append(t);
+        else if (!append(t)) break;
       } catch {
         fileErr = `Could not read ${f.name}.`;
       }
@@ -396,7 +404,7 @@
         {/if}
       </div>
       <div class="right">
-        <ImportPreview {lines} {info} {busy} hasText={text.trim() !== ''} bind:selected on:skip={(e) => skip(e.detail)} />
+        <ImportPreview {lines} {info} {busy} hasText={text.trim() !== ''} stale={dirty || busy} bind:selected on:skip={(e) => skip(e.detail)} />
         {#if dialogErr}<div class="fixbox" role="alert">{dialogErr}</div>{/if}
         <div class="note">
           <span>ⓘ</span>
@@ -442,10 +450,17 @@
   .dh h3 { margin: 0; font-family: var(--f-display); font-size: 17px; font-weight: 600; }
   .dh .x { color: var(--mu); width: 24px; height: 24px; margin: -2px -6px -2px 0; border-radius: 7px; display: grid; place-items: center; }
   .dh .x:hover { color: var(--tx); background: var(--s2); }
-  .db { display: grid; grid-template-columns: 430px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; flex: 1 1 auto; }
+  /* A flex row (not a grid): its height is definite once the dialog hits its max height, so the
+     left column scrolls instead of being cut off. */
+  .db { display: flex; min-height: 0; flex: 1 1 auto; }
+  .left { flex: 0 0 430px; }
+  .right { flex: 1 1 0; }
   .db > div { padding: 12px 22px; display: flex; flex-direction: column; gap: 7px; min-width: 0; min-height: 0; }
-  .left { overflow-y: auto; scrollbar-width: none; }
-  .left::-webkit-scrollbar { display: none; }
+  /* Last resort on short windows (Custom order + proxy list): a thin bar shows there is more. */
+  .left { overflow-y: auto; }
+  .left::-webkit-scrollbar { width: 6px; }
+  .left::-webkit-scrollbar-thumb { background: var(--ln2); border-radius: 3px; }
+  .left::-webkit-scrollbar-track { background: transparent; }
   /* The preview never makes the dialog taller: it takes the left column's height and scrolls. */
   .right { border-left: 1px solid var(--ln); background: var(--bg); contain: size; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: none; }

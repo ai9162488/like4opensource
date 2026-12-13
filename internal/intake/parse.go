@@ -1,0 +1,270 @@
+// Package intake turns pasted or imported account text into structured lines
+// for the "Add accounts" preview. It never decodes or alters a secret.
+package intake
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"like4likes-tool/internal/fb"
+	"like4likes-tool/internal/netx"
+)
+
+// Format names a column layout. Explicit formats split on '|' or tab only,
+// because cookies contain ';' and ' '.
+type Format string
+
+const (
+	FormatAuto        Format = "auto"
+	FormatTokenProxy  Format = "token|proxy"
+	FormatCookieProxy Format = "cookie|proxy"
+	FormatShop        Format = "uid|password|2fa|cookie|token|proxy"
+	FormatEmail       Format = "email|password|cookie|proxy"
+	FormatCustom      Format = "custom"
+)
+
+// Line is one parsed input line. Err is plain English meant for end users.
+type Line struct {
+	No     int // 1-based line number in the pasted text (blank lines count)
+	Raw    string
+	Login  fb.LoginKind
+	Secret string // the token, or the cookie when there is no token
+	Cookie string // the cookie when the line has one (kept even next to a token)
+	Proxy  string // canonical netx.ProxySpec string; empty = direct
+	// UIDHint is the account id found in c_user or a leading digit field.
+	UIDHint string
+	Err     string
+}
+
+var (
+	tokenRe   = regexp.MustCompile(`EAA[A-Za-z0-9]{20,}`)
+	uidRe     = regexp.MustCompile(`^\d{5,20}$`)
+	cookieRe  = regexp.MustCompile(`(?i)^\s*cookie\s*:\s*`)
+	hardSplit = regexp.MustCompile(`[|\t]`)
+	softSplit = regexp.MustCompile(`[|\t,;\s]+`)
+	// A run of key=value pairs joined by "; " / ";" / spaces.
+	pairRun = regexp.MustCompile(`[A-Za-z0-9_.\-]+=[^;\s|,"]*(?:(?:;[ ]*|[ ]+)[A-Za-z0-9_.\-]+=[^;\s|,"]*)*`)
+)
+
+var customRoles = map[string]bool{"token": true, "cookie": true, "proxy": true, "uid": true, "skip": true}
+
+// Parse splits text into lines and parses each one. custom lists column roles
+// (token cookie proxy uid skip) and is used only with FormatCustom.
+func Parse(text string, f Format, custom []string) []Line {
+	var out []Line
+	seenUID := map[string]int{}
+	seenSecret := map[string]int{}
+	for i, raw := range strings.Split(text, "\n") {
+		s := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
+		if s == "" || strings.HasPrefix(s, "#") {
+			continue
+		}
+		l := parseLine(s, f, custom)
+		l.No, l.Raw = i+1, s
+		if l.Err == "" {
+			if n, ok := seenUID[l.UIDHint]; ok && l.UIDHint != "" {
+				l.Err = fmt.Sprintf("Duplicate of line %d", n)
+			} else if n, ok := seenSecret[l.Secret]; ok {
+				l.Err = fmt.Sprintf("Duplicate of line %d", n)
+			} else {
+				if l.UIDHint != "" {
+					seenUID[l.UIDHint] = l.No
+				}
+				seenSecret[l.Secret] = l.No
+			}
+		}
+		out = append(out, l)
+	}
+	return out
+}
+
+type fields struct{ token, cookie, proxy, uid string }
+
+func parseLine(s string, f Format, custom []string) Line {
+	s = stripQuotes(s)
+	switch f {
+	case FormatTokenProxy:
+		return explicit(s, []string{"token", "proxy"})
+	case FormatCookieProxy:
+		return explicit(s, []string{"cookie", "proxy"})
+	case FormatShop:
+		return explicit(s, []string{"uid", "skip", "skip", "cookie", "token", "proxy"})
+	case FormatEmail:
+		return explicit(s, []string{"skip", "skip", "cookie", "proxy"})
+	case FormatCustom:
+		for _, r := range custom {
+			if !customRoles[r] {
+				return Line{Err: fmt.Sprintf("Unknown column %q. Use token, cookie, proxy, uid or skip.", r)}
+			}
+		}
+		hasSecret := false
+		for _, r := range custom {
+			hasSecret = hasSecret || r == "token" || r == "cookie"
+		}
+		if !hasSecret {
+			return Line{Err: "Choose which column holds the token or cookie."}
+		}
+		return explicit(s, custom)
+	}
+	return auto(s)
+}
+
+func stripQuotes(s string) string {
+	for {
+		s = strings.TrimSpace(s)
+		if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+			s = s[1 : len(s)-1]
+			continue
+		}
+		return s
+	}
+}
+
+func cleanCookie(c string) string {
+	c = strings.TrimSpace(cookieRe.ReplaceAllString(stripQuotes(c), ""))
+	return strings.TrimRight(c, "; \t\"'")
+}
+
+// auto finds the cookie run first, then splits what remains on any separator.
+func auto(s string) Line {
+	s = cookieRe.ReplaceAllString(s, "")
+	var fl fields
+	rest := s
+	for _, loc := range pairRun.FindAllStringIndex(s, -1) {
+		run := cleanCookie(s[loc[0]:loc[1]])
+		if hasKey(run, "c_user") || hasKey(run, "xs") {
+			fl.cookie = run
+			rest = s[:loc[0]] + "|" + s[loc[1]:]
+			break
+		}
+	}
+	parts := softSplit.Split(rest, -1)
+	for i, p := range parts {
+		p = stripQuotes(p)
+		parts[i] = p
+		if fl.token == "" {
+			fl.token = tokenRe.FindString(p)
+		}
+	}
+	if len(parts) > 0 && uidRe.MatchString(parts[0]) {
+		fl.uid = parts[0]
+	}
+	for _, p := range parts {
+		if p == "" || tokenRe.MatchString(p) || uidRe.MatchString(p) {
+			continue
+		}
+		if looksLikeProxy(p) {
+			if spec, err := netx.ParseProxy(p); err == nil {
+				fl.proxy = spec.String()
+				break
+			} else if strings.Contains(p, "://") {
+				return Line{Err: fmt.Sprintf("Proxy %q is not valid.", p)}
+			}
+		}
+	}
+	return build(fl)
+}
+
+// looksLikeProxy keeps passwords such as "ab:1234" from being read as proxies.
+func looksLikeProxy(p string) bool {
+	if strings.Contains(p, "://") || strings.HasPrefix(p, "[") {
+		return true
+	}
+	host := p
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	host, _, _ = strings.Cut(host, ":")
+	return strings.Contains(host, ".") || host == "localhost"
+}
+
+func explicit(s string, roles []string) Line {
+	cells := hardSplit.Split(s, -1)
+	var fl fields
+	for i, c := range cells {
+		if i >= len(roles) {
+			break
+		}
+		c = stripQuotes(c)
+		if c == "" {
+			continue
+		}
+		switch roles[i] {
+		case "token":
+			t := tokenRe.FindString(c)
+			if t == "" {
+				if strings.Contains(c, "c_user=") || strings.Contains(c, "xs=") {
+					return Line{Err: "This column should hold a token, but it holds a cookie. Pick another format."}
+				}
+				return Line{Err: "No token found. A token starts with EAA."}
+			}
+			fl.token = t
+		case "cookie":
+			if tokenRe.MatchString(c) && !strings.Contains(c, "=") {
+				return Line{Err: "This column should hold a cookie, but it holds a token. Pick another format."}
+			}
+			fl.cookie = cleanCookie(c)
+		case "proxy":
+			spec, err := netx.ParseProxy(c)
+			if err != nil {
+				return Line{Err: fmt.Sprintf("Proxy %q is not valid.", c)}
+			}
+			fl.proxy = spec.String()
+		case "uid":
+			if uidRe.MatchString(c) {
+				fl.uid = c
+			}
+		}
+	}
+	return build(fl)
+}
+
+func hasKey(cookie, key string) bool {
+	for _, p := range strings.Split(cookie, ";") {
+		if k, _, ok := strings.Cut(strings.TrimSpace(p), "="); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// cookieValue returns the raw (never decoded) value of key, or "".
+func cookieValue(cookie, key string) string {
+	for _, p := range strings.Split(cookie, ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+		if ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func build(fl fields) Line {
+	l := Line{Proxy: fl.proxy, UIDHint: fl.uid}
+	cookieOK, cookieErr := "", ""
+	if fl.cookie != "" {
+		switch {
+		case cookieValue(fl.cookie, "c_user") == "":
+			cookieErr = "Cookie is missing c_user. Log in again and copy the whole cookie."
+		case cookieValue(fl.cookie, "xs") == "":
+			cookieErr = "Cookie is missing xs. Log in again and copy the whole cookie."
+		default:
+			cookieOK = fl.cookie
+		}
+		if c := cookieValue(fl.cookie, "c_user"); uidRe.MatchString(c) {
+			l.UIDHint = c
+		}
+	}
+	switch {
+	case fl.token != "":
+		l.Login, l.Secret, l.Cookie = fb.LoginToken, fl.token, cookieOK
+	case cookieOK != "":
+		l.Login, l.Secret, l.Cookie = fb.LoginCookie, cookieOK, cookieOK
+	case cookieErr != "":
+		l.Err = cookieErr
+	default:
+		l.Err = "No token or cookie found."
+	}
+	return l
+}

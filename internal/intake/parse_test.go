@@ -1,0 +1,168 @@
+package intake
+
+import (
+	"strings"
+	"testing"
+
+	"like4likes-tool/internal/fb"
+)
+
+const (
+	tokA = "EAAGabcdefghijklmnopqrstuvwxyz0123456789ABCD"
+	tokB = "EAAGzyxwvutsrqponmlkjihgfedcba9876543210ZYXW"
+	tokC = "EAABqwertyuiopasdfghjklzxcvbnm1234567890QWER"
+	ck4  = "c_user=61553208874419;xs=38%3AkP9fAbCd%3A2%3A1700000000;datr=Zx9y"
+	ck2  = "c_user=100072318855102; xs=41%3Av9Kc%3A2; fr=0abc.AWX_1; datr=qq"
+)
+
+func TestMockupLines(t *testing.T) {
+	text := strings.Join([]string{
+		"100089441207733|Pass123|JBSWY3DPEHPK3PXP|c_user=100089441207733; xs=7%3Aabc|" + tokA + "|45.86.201.14:8000:u1:p1",
+		ck2 + " socks5://us:pw@9.9.9.9:1080",
+		tokB,
+		"mail@example.com\tsecret1\t" + ck4,
+		"c_user=61550; xs=",
+		tokC + ",23.94.55.120:6012",
+		"100090015566241|" + tokB + "x",
+	}, "\n")
+	got := Parse(text, FormatAuto, nil)
+	if len(got) != 7 {
+		t.Fatalf("lines = %d", len(got))
+	}
+	l := got[0]
+	if l.Err != "" || l.Login != fb.LoginToken || l.Secret != tokA || l.Proxy != "http://u1:p1@45.86.201.14:8000" || l.UIDHint != "100089441207733" || l.Cookie == "" {
+		t.Errorf("line1 = %+v", l)
+	}
+	l = got[1]
+	if l.Err != "" || l.Login != fb.LoginCookie || l.Secret != ck2 || l.Proxy != "socks5://us:pw@9.9.9.9:1080" || l.UIDHint != "100072318855102" {
+		t.Errorf("line2 = %+v", l)
+	}
+	l = got[2]
+	if l.Err != "" || l.Login != fb.LoginToken || l.Secret != tokB || l.Proxy != "" {
+		t.Errorf("line3 = %+v", l)
+	}
+	l = got[3]
+	if l.Err != "" || l.Login != fb.LoginCookie || l.Secret != ck4 || l.UIDHint != "61553208874419" || l.Proxy != "" {
+		t.Errorf("line4 = %+v", l)
+	}
+	l = got[4]
+	if !strings.Contains(l.Err, "xs") {
+		t.Errorf("line5 = %+v", l)
+	}
+	l = got[5]
+	if l.Err != "" || l.Login != fb.LoginToken || l.Secret != tokC || l.Proxy != "http://23.94.55.120:6012" {
+		t.Errorf("line6 = %+v", l)
+	}
+	l = got[6]
+	if l.Err != "" || l.Login != fb.LoginToken || l.UIDHint != "100090015566241" {
+		t.Errorf("line7 = %+v", l)
+	}
+	for i, g := range got {
+		if g.No != i+1 {
+			t.Errorf("line %d has No %d", i, g.No)
+		}
+	}
+}
+
+func TestMessyInput(t *testing.T) {
+	text := "\"" + tokA + "\"  \r\n\r\n# comment\r\nCookie: " + ck2 + "   \r\n'" + tokB + "|1.2.3.4:80'\r\n"
+	got := Parse(text, FormatAuto, nil)
+	if len(got) != 3 {
+		t.Fatalf("lines = %d: %+v", len(got), got)
+	}
+	if got[0].Secret != tokA || got[0].Err != "" || got[0].No != 1 {
+		t.Errorf("quoted token = %+v", got[0])
+	}
+	if got[1].Secret != ck2 || got[1].Login != fb.LoginCookie || got[1].No != 4 {
+		t.Errorf("cookie prefix = %+v", got[1])
+	}
+	if got[2].Secret != tokB || got[2].Proxy != "http://1.2.3.4:80" {
+		t.Errorf("quoted pair = %+v", got[2])
+	}
+}
+
+func TestCookieValueNeverDecoded(t *testing.T) {
+	got := Parse("c_user=100072318855102; xs=41%3Av9Kc", FormatAuto, nil)
+	if got[0].Secret != "c_user=100072318855102; xs=41%3Av9Kc" {
+		t.Errorf("secret changed: %q", got[0].Secret)
+	}
+}
+
+func TestNoSecret(t *testing.T) {
+	got := Parse("hello world\nc_user=123456; datr=x", FormatAuto, nil)
+	if got[0].Err != "No token or cookie found." {
+		t.Errorf("err = %q", got[0].Err)
+	}
+	if !strings.Contains(got[1].Err, "xs") {
+		t.Errorf("err = %q", got[1].Err)
+	}
+	if !strings.Contains(Parse("xs=abc; datr=x", FormatAuto, nil)[0].Err, "c_user") {
+		t.Errorf("missing c_user not reported")
+	}
+}
+
+func TestTokenProxyFormat(t *testing.T) {
+	got := Parse(tokA+"|1.2.3.4:80\n"+ck2+"|1.2.3.4:80\n"+tokB+"|bad\n"+tokC, FormatTokenProxy, nil)
+	if got[0].Err != "" || got[0].Proxy != "http://1.2.3.4:80" || got[0].Login != fb.LoginToken {
+		t.Errorf("ok line = %+v", got[0])
+	}
+	if got[1].Err == "" {
+		t.Errorf("cookie in token column must fail: %+v", got[1])
+	}
+	if got[2].Err != `Proxy "bad" is not valid.` {
+		t.Errorf("bad proxy err = %q", got[2].Err)
+	}
+	if got[3].Err != "" || got[3].Proxy != "" {
+		t.Errorf("token only = %+v", got[3])
+	}
+}
+
+func TestCookieProxyFormatKeepsSemicolons(t *testing.T) {
+	got := Parse(ck2+"|socks5://a:b@1.1.1.1:9", FormatCookieProxy, nil)
+	if got[0].Err != "" || got[0].Secret != ck2 || got[0].Proxy != "socks5://a:b@1.1.1.1:9" {
+		t.Errorf("line = %+v", got[0])
+	}
+	if Parse(tokA+"|", FormatCookieProxy, nil)[0].Err == "" {
+		t.Errorf("token in cookie column must fail")
+	}
+}
+
+func TestShopAndEmailFormats(t *testing.T) {
+	got := Parse("100089441207733|pw|2fa||"+tokA+"|1.2.3.4:80:u:p", FormatShop, nil)
+	if got[0].Err != "" || got[0].Login != fb.LoginToken || got[0].UIDHint != "100089441207733" || got[0].Proxy != "http://u:p@1.2.3.4:80" {
+		t.Errorf("shop = %+v", got[0])
+	}
+	got = Parse("a@b.com|pw|"+ck4+"|1.2.3.4:80", FormatEmail, nil)
+	if got[0].Err != "" || got[0].Login != fb.LoginCookie || got[0].Secret != ck4 || got[0].Proxy != "http://1.2.3.4:80" {
+		t.Errorf("email = %+v", got[0])
+	}
+}
+
+func TestCustomFormat(t *testing.T) {
+	got := Parse("junk\t"+tokA+"\t1.2.3.4:80", FormatCustom, []string{"skip", "token", "proxy"})
+	if got[0].Err != "" || got[0].Secret != tokA || got[0].Proxy != "http://1.2.3.4:80" {
+		t.Errorf("custom = %+v", got[0])
+	}
+	got = Parse("x|"+tokA, FormatCustom, []string{"skip", "bogus"})
+	if got[0].Err == "" {
+		t.Errorf("unknown role must error")
+	}
+	got = Parse("x|y", FormatCustom, []string{"skip", "uid"})
+	if got[0].Err == "" {
+		t.Errorf("no token/cookie role must error")
+	}
+}
+
+func TestDuplicates(t *testing.T) {
+	text := tokA + "\n" + ck2 + "\n" + tokA + "\n" + "100072318855102|" + tokB + "\n" + tokB
+	got := Parse(text, FormatAuto, nil)
+	if got[2].Err != "Duplicate of line 1" {
+		t.Errorf("same token: %q", got[2].Err)
+	}
+	if got[3].Err != "Duplicate of line 2" {
+		t.Errorf("same uid: %q", got[3].Err)
+	}
+	if got[4].Err != "" {
+		t.Errorf("tokB first valid use after errored dup: %q", got[4].Err)
+	}
+}

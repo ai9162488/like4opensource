@@ -27,7 +27,10 @@ func NewClient(p ProxySpec, timeout time.Duration) *http.Client {
 				auth = &proxy.Auth{User: p.User, Password: p.Pass}
 			}
 			d, err := proxy.SOCKS5("tcp", net.JoinHostPort(p.Host, strconv.Itoa(p.Port)), auth, &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second})
-			if err == nil {
+			if err != nil {
+				// Never fall back to a direct connection when the proxy setup fails.
+				tr.DialContext = func(context.Context, string, string) (net.Conn, error) { return nil, err }
+			} else {
 				if cd, ok := d.(proxy.ContextDialer); ok {
 					tr.DialContext = cd.DialContext
 				} else {

@@ -29,7 +29,12 @@ type APIError struct {
 	HTTP       int
 	Reasons    []string
 	RetryAfter time.Duration
+
+	cause error // underlying transport/decode error, if any
 }
+
+// Unwrap exposes the underlying error so errors.Is(err, context.Canceled) works.
+func (e *APIError) Unwrap() error { return e.cause }
 
 func (e *APIError) Error() string {
 	s := fmt.Sprintf("like4likes: %s (HTTP %d)", e.Code, e.HTTP)

@@ -200,6 +200,34 @@ func TestNonJSONIsBusy(t *testing.T) {
 	})
 }
 
+func TestContextCancelUnwraps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(200 * time.Millisecond)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := New(srv.URL, "t").Me(ctx)
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != CodeBusy || !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRetryAfterCapped(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "99999")
+		w.WriteHeader(429)
+		io.WriteString(w, `{"ok":false,"error":"WAIT"}`)
+	}))
+	defer srv.Close()
+	_, err := New(srv.URL, "t").Me(context.Background())
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Wait() != 5*time.Minute {
+		t.Fatalf("err = %v", err)
+	}
+}
+
 func TestNewDefaults(t *testing.T) {
 	c := New("", "t")
 	if c.BaseURL != DefaultBaseURL || c.HTTP.Timeout != 30*time.Second {
@@ -255,7 +283,17 @@ func TestObjectIDFromTarget(t *testing.T) {
 		"https://web.facebook.com/permalink.php?story_fbid=55&id=77": "77_55",
 		"https://mobile.facebook.com/profile.php?id=1000123":         "1000123",
 		"https://www.facebook.com/groups/4242/":                      "4242",
-		"https://www.facebook.com/groups/4242/posts/9":               "4242",
+		"https://www.facebook.com/groups/4242/posts/9":               "4242_9",
+		"https://www.facebook.com/groups/4242/permalink/9/":          "4242_9",
+		"https://www.facebook.com/groups/mygroup/posts/9":            "9",
+		"https://www.facebook.com/groups/mygroup/permalink/pfbid1":   "pfbid1",
+		"https://www.facebook.com/photo.php?fbid=123&set=a.1":        "123",
+		"https://www.facebook.com/somepage/videos/555/":              "555",
+		"https://www.facebook.com/watch/?v=777":                      "777",
+		"https://www.facebook.com/share/p/AbC/":                      "",
+		"https://www.facebook.com/reel/99":                           "",
+		"https://facebook.com/somepage/posts/5":                      "5",
+		"https://fb.com/100012345678902/posts/42":                    "100012345678902_42",
 		"https://www.facebook.com/someuser":                          "someuser",
 		"https://www.facebook.com/someuser?ref=x":                    "someuser",
 		"https://www.facebook.com/":                                  "",

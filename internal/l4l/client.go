@@ -16,7 +16,10 @@ import (
 // DefaultBaseURL is the production like4likes site.
 const DefaultBaseURL = "https://web.like4likes.com"
 
-const addChunk = 1000
+const (
+	addChunk      = 1000
+	maxRetryAfter = 5 * time.Minute
+)
 
 // Client talks to like4likes. Calls go direct (no proxy).
 type Client struct {
@@ -63,7 +66,9 @@ type envelope struct {
 	Reasons []string `json:"reasons"`
 }
 
-func busy(status int) *APIError { return &APIError{Code: CodeBusy, HTTP: status} }
+func busy(status int, cause error) *APIError {
+	return &APIError{Code: CodeBusy, HTTP: status, cause: cause}
+}
 
 // do sends one request and decodes a successful body into out (if non-nil).
 // Every failure is an *APIError.
@@ -78,7 +83,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, rd)
 	if err != nil {
-		return busy(0)
+		return busy(0, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Accept", "application/json")
@@ -87,18 +92,18 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return busy(0)
+		return busy(0, err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return busy(resp.StatusCode)
+		return busy(resp.StatusCode, err)
 	}
 	var env envelope
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(&env); err != nil {
-		return busy(resp.StatusCode)
+		return busy(resp.StatusCode, err)
 	}
 	if env.OK && resp.StatusCode < 400 {
 		if out == nil {
@@ -107,17 +112,17 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		if err := dec.Decode(out); err != nil {
-			return busy(resp.StatusCode)
+			return busy(resp.StatusCode, err)
 		}
 		return nil
 	}
 	if env.Error == "" {
-		return busy(resp.StatusCode)
+		return busy(resp.StatusCode, nil)
 	}
 	ae := &APIError{Code: env.Error, HTTP: resp.StatusCode, Reasons: env.Reasons}
 	if s := resp.Header.Get("Retry-After"); s != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
-			ae.RetryAfter = time.Duration(n) * time.Second
+			ae.RetryAfter = min(time.Duration(n)*time.Second, maxRetryAfter)
 		}
 	}
 	return ae
@@ -201,21 +206,33 @@ func (c *Client) AddAccounts(ctx context.Context, uids []string) (AddResult, err
 }
 
 var (
-	reHost     = regexp.MustCompile(`^https?://(?:www|m|web|mobile)\.facebook\.com/`)
-	reDigits   = regexp.MustCompile(`^\d+$`)
-	reGroup    = regexp.MustCompile(`^groups/([^/?#]+)`)
-	rePost     = regexp.MustCompile(`^([^/?#]+)/posts/([^/?#]+)`)
-	reStory    = regexp.MustCompile(`^permalink\.php\?(.*)$`)
-	reProfile  = regexp.MustCompile(`^profile\.php\?(.*)$`)
-	reFirstSeg = regexp.MustCompile(`^([^/?#]+)`)
+	reHost    = regexp.MustCompile(`^https?://(?:(?:www|m|web|mobile)\.)?(?:facebook|fb)\.com/`)
+	reDigits  = regexp.MustCompile(`^\d+$`)
+	reGroupP  = regexp.MustCompile(`^groups/([^/?#]+)/(?:posts|permalink)/([^/?#]+)`)
+	reGroup   = regexp.MustCompile(`^groups/([^/?#]+)`)
+	rePost    = regexp.MustCompile(`^([^/?#]+)/posts/([^/?#]+)`)
+	reVideo   = regexp.MustCompile(`^[^/?#]+/videos/([^/?#]+)`)
+	reStory   = regexp.MustCompile(`^permalink\.php\?(.*)$`)
+	reProfile = regexp.MustCompile(`^profile\.php\?(.*)$`)
+	rePhoto   = regexp.MustCompile(`^photo\.php\?(.*)$`)
+	reWatch   = regexp.MustCompile(`^watch/?\?(.*)$`)
+	reUnknown = regexp.MustCompile(`^(?:share|reel|watch|stories|events|hashtag)(?:[/?#]|$)`)
+	reFirst   = regexp.MustCompile(`^([^/?#]+)`)
 )
 
 // objectIDFromTarget derives the Facebook object id from a task target when
-// the API did not supply one.
+// the API did not supply one. An empty result means "unknown form": the
+// caller must skip the task rather than guess.
 func objectIDFromTarget(target string) string {
 	p := reHost.ReplaceAllString(target, "")
 	if p == target {
 		return "" // not a Facebook URL: nothing to derive
+	}
+	if m := reGroupP.FindStringSubmatch(p); m != nil {
+		if reDigits.MatchString(m[1]) && reDigits.MatchString(m[2]) {
+			return m[1] + "_" + m[2]
+		}
+		return m[2]
 	}
 	if m := reGroup.FindStringSubmatch(p); m != nil {
 		return m[1]
@@ -225,6 +242,9 @@ func objectIDFromTarget(target string) string {
 			return m[1] + "_" + m[2]
 		}
 		return m[2]
+	}
+	if m := reVideo.FindStringSubmatch(p); m != nil {
+		return m[1]
 	}
 	if m := reStory.FindStringSubmatch(p); m != nil {
 		q := queryOf(m[1])
@@ -236,7 +256,16 @@ func objectIDFromTarget(target string) string {
 	if m := reProfile.FindStringSubmatch(p); m != nil {
 		return queryOf(m[1])["id"]
 	}
-	if m := reFirstSeg.FindStringSubmatch(p); m != nil {
+	if m := rePhoto.FindStringSubmatch(p); m != nil {
+		return queryOf(m[1])["fbid"]
+	}
+	if m := reWatch.FindStringSubmatch(p); m != nil {
+		return queryOf(m[1])["v"]
+	}
+	if reUnknown.MatchString(p) {
+		return ""
+	}
+	if m := reFirst.FindStringSubmatch(p); m != nil {
 		return m[1]
 	}
 	return ""

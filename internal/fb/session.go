@@ -74,11 +74,15 @@ func NewSession(kind LoginKind, secret, ua string, hc *http.Client) *Session {
 var reDigitsOnly = regexp.MustCompile(`^\d+$`)
 
 // cookieUID returns the numeric c_user value of a cookie string, or "".
+// Surrounding quotes and percent-encoding around the value are tolerated.
 func cookieUID(cookie string) string {
 	for _, part := range strings.Split(cookie, ";") {
 		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if ok && strings.TrimSpace(k) == "c_user" {
-			v = strings.TrimSpace(v)
+			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			if u, err := url.QueryUnescape(v); err == nil {
+				v = strings.Trim(strings.TrimSpace(u), `"'`)
+			}
 			if reDigitsOnly.MatchString(v) {
 				return v
 			}

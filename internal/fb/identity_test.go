@@ -70,6 +70,18 @@ func TestCookieUID(t *testing.T) {
 	if got := NewSession(LoginCookie, " datr=2;c_user=100012345 ;xs=1 ", testUA, nil).UID; got != "100012345" {
 		t.Fatalf("spaced cookie uid %q", got)
 	}
+	for _, c := range []struct{ cookie, want string }{
+		{`c_user="123456789"; xs=1`, "123456789"},
+		{`c_user='123456789'`, "123456789"},
+		{`xs=1; c_user=%22123456789%22`, "123456789"},
+		{`c_user=1234%35`, "12345"},
+		{`c_user=12a4`, ""},
+		{`c_user=%zz`, ""},
+	} {
+		if got := NewSession(LoginCookie, c.cookie, testUA, nil).UID; got != c.want {
+			t.Fatalf("%q: uid %q want %q", c.cookie, got, c.want)
+		}
+	}
 	tok := NewSession(LoginToken, "EAAGtest", testUA, nil)
 	if tok.Token != "EAAGtest" || tok.Cookie != "" || tok.UID != "" {
 		t.Fatalf("token session %+v", tok)
@@ -122,8 +134,8 @@ func TestWhoAmIPage(t *testing.T) {
 			w.Write([]byte(`{"id":"200098765","name":"Corner Bakery"}`))
 			return
 		}
-		if r.URL.Query().Get("fields") == "id,name,category" {
-			w.Write([]byte(`{"id":"200098765","name":"Corner Bakery","category":"Bakery"}`))
+		if r.URL.Query().Get("fields") == "category" {
+			w.Write([]byte(`{"category":"Bakery","id":"200098765"}`))
 			return
 		}
 		http.NotFound(w, r)
@@ -141,19 +153,38 @@ func TestWhoAmIPage(t *testing.T) {
 	}
 }
 
-func TestWhoAmIMetadataFieldRejected(t *testing.T) {
-	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("metadata") == "1" {
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error":{"message":"(#100) Tried accessing nonexisting field (metadata) on node type (Page)","type":"OAuthException","code":100}}`))
-			return
+// modernGraph mimics a Graph version that rejects unknown fields: metadata
+// is gone for everyone, and "category" exists only on Page nodes.
+func modernGraph(isPage bool) func(w http.ResponseWriter, r *http.Request) {
+	node, id, name := "User", "100012345", "Ana Lee"
+	if isPage {
+		node, id, name = "Page", "200098765", "Corner Bakery"
+	}
+	reject := func(w http.ResponseWriter, field string) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":{"message":"(#100) Tried accessing nonexisting field (` + field + `) on node type (` + node + `)","type":"OAuthException","code":100}}`))
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		fields := r.URL.Query().Get("fields")
+		switch {
+		case r.URL.Path != "/me":
+			http.NotFound(w, r)
+		case r.URL.Query().Get("metadata") == "1" || strings.Contains(fields, "metadata"):
+			reject(w, "metadata")
+		case strings.Contains(fields, "category") && !isPage:
+			reject(w, "category")
+		case fields == "category":
+			w.Write([]byte(`{"category":"Bakery","id":"` + id + `"}`))
+		case fields == "id,name":
+			w.Write([]byte(`{"id":"` + id + `","name":"` + name + `"}`))
+		default:
+			http.NotFound(w, r)
 		}
-		if r.URL.Query().Get("fields") == "id,name,category" {
-			w.Write([]byte(`{"id":"200098765","name":"Corner Bakery","category":"Bakery"}`))
-			return
-		}
-		http.NotFound(w, r)
-	})
+	}
+}
+
+func TestWhoAmIMetadataFieldRejectedPage(t *testing.T) {
+	f := newFakeFB(t, modernGraph(true))
 	s := newTestSession(LoginToken, "EAAGpage", f.hosts())
 	id, err := s.WhoAmI(context.Background())
 	if err != nil {
@@ -161,6 +192,34 @@ func TestWhoAmIMetadataFieldRejected(t *testing.T) {
 	}
 	if id != (Identity{UID: "200098765", Name: "Corner Bakery", IsPage: true}) || s.UID != "200098765" {
 		t.Fatalf("identity %+v uid %q", id, s.UID)
+	}
+}
+
+func TestWhoAmICategoryRejectedIsUser(t *testing.T) {
+	f := newFakeFB(t, modernGraph(false))
+	s := newTestSession(LoginToken, "EAAGuser", f.hosts())
+	id, err := s.WhoAmI(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id != (Identity{UID: "100012345", Name: "Ana Lee", IsPage: false}) || s.UID != "100012345" {
+		t.Fatalf("identity %+v uid %q", id, s.UID)
+	}
+}
+
+func TestWhoAmICategoryProbeDeadToken(t *testing.T) {
+	dead := fixture(t, "dead_expired.json")
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("fields") == "category" {
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(dead))
+			return
+		}
+		w.Write([]byte(`{"id":"100055","name":"Bo Tran"}`))
+	})
+	s := newTestSession(LoginToken, "EAAGx", f.hosts())
+	if _, err := s.WhoAmI(context.Background()); !errors.Is(err, ErrLoginDead) {
+		t.Fatalf("want ErrLoginDead, got %v", err)
 	}
 }
 

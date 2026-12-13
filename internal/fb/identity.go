@@ -59,38 +59,48 @@ func (s *Session) graphGet(ctx context.Context, rawURL string, v any) error {
 	return nil
 }
 
+// isHardFailure reports errors that must stop identity probing: a dead
+// login, a cancelled context or a transport failure.
+func isHardFailure(err error) bool {
+	return errors.Is(err, ErrLoginDead) || errors.Is(err, context.Canceled) || netx.IsNetFailure(err)
+}
+
 // whoAmIToken reads id + name + user/page from the token. metadata{type} is
-// the fast path; newer Graph versions drop metadata, so when it is missing
-// the "category" field decides (only pages have one).
+// the fast path. Newer Graph versions drop metadata (or reject the field),
+// so then id+name are read on their own and a separate "category" probe
+// decides: only pages have that field, and a User node rejects it, so any
+// soft failure or empty category means "user".
 func (s *Session) whoAmIToken(ctx context.Context) (Identity, error) {
 	var me graphMe
 	q := url.Values{"metadata": {"1"}, "fields": {"id,name,metadata{type}"}}
 	err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &me)
-	if err != nil && (errors.Is(err, ErrLoginDead) || errors.Is(err, context.Canceled) || netx.IsNetFailure(err)) {
+	if err != nil && isHardFailure(err) {
 		return Identity{}, err
 	}
-	// A Graph version without metadata may also reject the field outright
-	// ("nonexisting field"); that, like a missing type, goes to the fallback.
 	kind := ""
 	if err == nil {
 		kind = me.Metadata.Type
-	}
-	if kind == "" {
-		var cat graphMe
-		q := url.Values{"fields": {"id,name,category"}}
-		if err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &cat); err != nil {
+	} else {
+		me = graphMe{}
+		q := url.Values{"fields": {"id,name"}}
+		if err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &me); err != nil {
 			return Identity{}, err
-		}
-		if me.ID == "" || me.Name == "" {
-			me.ID, me.Name = cat.ID, cat.Name
-		}
-		kind = "user"
-		if cat.Category != "" {
-			kind = "page"
 		}
 	}
 	if me.Name == "" || me.ID == "" {
 		return Identity{}, errors.New("fb: token reply has no id/name")
+	}
+	if kind == "" {
+		var cat graphMe
+		q := url.Values{"fields": {"category"}}
+		err := s.graphGet(ctx, s.Hosts.Graph+"/me?"+q.Encode(), &cat)
+		if err != nil && isHardFailure(err) {
+			return Identity{}, err
+		}
+		kind = "user"
+		if err == nil && cat.Category != "" {
+			kind = "page"
+		}
 	}
 	s.UID = me.ID
 	return Identity{UID: me.ID, Name: me.Name, IsPage: kind == "page"}, nil

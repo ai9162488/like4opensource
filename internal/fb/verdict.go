@@ -141,7 +141,8 @@ var verdictRules = []rule{
 		"temporarily restricted",
 		"The action attempted has been deemed abusive or is otherwise disallowed",
 		"We limit how often you can",
-		// Title/message of the Graph "going too fast" block.
+		// Addition beyond the original list: title/message of the Graph
+		// "going too fast" block.
 		"Temporarily Blocked",
 		"temporarily blocked",
 	}},
@@ -166,7 +167,8 @@ var verdictRules = []rule{
 		"Error loading application",
 		"This Page access token belongs to a Page that is not accessible",
 		"Invalid OAuth access token - Cannot parse access token",
-		// Expired / invalid token (Graph OAuthException 190).
+		// Addition beyond the original list: expired / invalid token
+		// (Graph OAuthException 190).
 		"Error validating access token",
 	}},
 

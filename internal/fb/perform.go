@@ -310,7 +310,7 @@ func (s *Session) runAction(ctx context.Context, mode retryMode, try func(contex
 		out := Judge(a.body, s.Kind)
 		if out == Retry {
 			if noticeCleared {
-				return Result{LoginDead, "automation notice"}
+				return Result{LoginDead, "automation checkpoint"}
 			}
 			noticeCleared = true
 			ok, err := s.clearAutomationNotice(ctx)
@@ -320,7 +320,7 @@ func (s *Session) runAction(ctx context.Context, mode retryMode, try func(contex
 			case ctx.Err() != nil:
 				return Result{Failed, "cancelled"}
 			case err == nil, errors.Is(err, ErrLoginDead):
-				return Result{LoginDead, "automation notice"}
+				return Result{LoginDead, "automation checkpoint"}
 			case netx.IsNetFailure(err):
 				return Result{NetFail, "network error"}
 			default:

@@ -43,12 +43,30 @@ type graphMe struct {
 // graphGet fetches a Graph URL and decodes it into v. Error bodies are run
 // through Judge so a dead token surfaces as ErrLoginDead.
 func (s *Session) graphGet(ctx context.Context, rawURL string, v any) error {
+	return s.graphGetOnce(ctx, rawURL, v, true)
+}
+
+func (s *Session) graphGetOnce(ctx context.Context, rawURL string, v any, mayClear bool) error {
 	rep, err := s.get(ctx, rawURL)
 	if err != nil {
 		return err
 	}
-	if verdict := Judge(rep.Body, s.Kind); verdict == LoginDead {
+	switch Judge(rep.Body, s.Kind) {
+	case LoginDead:
 		return fmt.Errorf("%w (%s)", ErrLoginDead, graphErrorCode(rep.Body))
+	case Retry:
+		// Automation notice (190/459): dismiss it once, as actions do; if it
+		// stays, the account must pass the checkpoint in a browser.
+		if mayClear {
+			ok, cerr := s.clearAutomationNotice(ctx)
+			switch {
+			case ok:
+				return s.graphGetOnce(ctx, rawURL, v, false)
+			case cerr != nil && !errors.Is(cerr, ErrLoginDead):
+				return cerr
+			}
+		}
+		return fmt.Errorf("%w (%s, automation checkpoint)", ErrLoginDead, graphErrorCode(rep.Body))
 	}
 	if rep.Status != 200 {
 		return fmt.Errorf("fb: graph status %d (%s)", rep.Status, graphErrorCode(rep.Body))
@@ -219,5 +237,10 @@ func graphErrorCode(body string) string {
 	if json.Unmarshal([]byte(body), &e) != nil || e.Error.Code == 0 {
 		return "no error code"
 	}
-	return fmt.Sprintf("code %d/%d", e.Error.Code, e.Error.Subcode)
+	code := fmt.Sprintf("code %d/%d", e.Error.Code, e.Error.Subcode)
+	// 190 with subcode 490 / 459: the account is held at a checkpoint.
+	if e.Error.Code == 190 && (e.Error.Subcode == 490 || e.Error.Subcode == 459) {
+		code += " checkpoint"
+	}
+	return code
 }

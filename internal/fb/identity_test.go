@@ -441,3 +441,71 @@ func TestLoadFormTokenNetFailureNotCounted(t *testing.T) {
 		t.Fatalf("net failures counted: %d", s.formFails)
 	}
 }
+
+// A token stuck at a checkpoint (190 with subcode 490 or 459) must say so,
+// so the engine can show Checkpoint instead of Token expired.
+func TestWhoAmICheckpointNote(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       bool
+	}{
+		{"490", fixture(t, "dead_checkpoint.json"), true},
+		{"459", `{"error":{"message":"Error validating access token: You cannot access the app till you log in to www.facebook.com and follow the instructions given.","type":"OAuthException","code":190,"error_subcode":459}}`, true},
+		{"expired", fixture(t, "dead_expired.json"), false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				w.Write([]byte(c.body))
+			})
+			s := newTestSession(LoginToken, "EAAGold", f.hosts())
+			_, err := s.WhoAmI(context.Background())
+			if !errors.Is(err, ErrLoginDead) {
+				t.Fatalf("want ErrLoginDead, got %v", err)
+			}
+			if got := strings.Contains(strings.ToLower(err.Error()), "checkpoint"); got != c.want {
+				t.Fatalf("checkpoint in %q = %v, want %v", err, got, c.want)
+			}
+		})
+	}
+}
+
+func TestPerformCheckpointNote(t *testing.T) {
+	body := fixture(t, "dead_checkpoint.json")
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(body))
+	})
+	s := newTestSession(LoginToken, "EAAGold", f.hosts())
+	res := s.Perform(context.Background(), "follow", "100012345678901", "")
+	if res.Outcome != LoginDead || !strings.Contains(strings.ToLower(res.Note), "checkpoint") {
+		t.Fatalf("got %v %q", res.Outcome, res.Note)
+	}
+}
+
+// The automation notice (190/459) seen during the login check is dismissed
+// once, as for actions; if that works the check goes on normally.
+func TestWhoAmIClearsAutomationNotice(t *testing.T) {
+	var cleared atomic.Bool
+	notice := `{"error":{"message":"Error validating access token: You cannot access the app till you log in to www.facebook.com and follow the instructions given.","type":"OAuthException","code":190,"error_subcode":459}}`
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/graphql":
+			cleared.Store(true)
+			w.Write([]byte(`{"data":{},"success":true}`))
+		case !cleared.Load():
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(notice))
+		case r.URL.Path == "/me":
+			w.Write([]byte(`{"id":"100012345","name":"Ana Lee","metadata":{"type":"user"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	s := newTestSession(LoginToken, "EAAGtok", f.hosts())
+	id, err := s.WhoAmI(context.Background())
+	if err != nil || id.UID != "100012345" {
+		t.Fatalf("got %+v, %v", id, err)
+	}
+}

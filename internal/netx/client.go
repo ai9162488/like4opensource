@@ -77,8 +77,10 @@ var (
 	// through the proxy is what the accounts need.
 	probeFBURL      = "https://www.facebook.com/"
 	probeCountryURL = "https://ipapi.co/" // + ip + "/country/"
-	// probeTry is the time limit of each request.
-	probeTry = 4 * time.Second
+	// probeTry is the time limit of each IP-service request; probeFBTry
+	// that of the Facebook check, which decides for slow proxies.
+	probeTry   = 4 * time.Second
+	probeFBTry = 10 * time.Second
 )
 
 // Probe checks the exit IP (and, best effort, country) seen through p. The
@@ -193,14 +195,15 @@ func countryCode(s string) string {
 	return cc
 }
 
-// reach reports whether u answers through c: any HTTP response counts
-// (redirects are not followed), a proxy refusal does not.
+// reach reports whether u answers through c within probeFBTry: any HTTP
+// response counts (redirects are not followed), a proxy refusal does not.
 func reach(ctx context.Context, c *http.Client, u string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return err
 	}
 	nc := *c
+	nc.Timeout = probeFBTry
 	nc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := nc.Do(req)
 	if err != nil {

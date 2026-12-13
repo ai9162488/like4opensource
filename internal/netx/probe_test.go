@@ -15,9 +15,11 @@ import (
 // setProbe points the probe at test endpoints for one test.
 func setProbe(t *testing.T, ips []string, fb, country string, try time.Duration) {
 	t.Helper()
-	oldIPs, oldFB, oldC, oldTry := probeIPURLs, probeFBURL, probeCountryURL, probeTry
-	probeIPURLs, probeFBURL, probeCountryURL, probeTry = ips, fb, country, try
-	t.Cleanup(func() { probeIPURLs, probeFBURL, probeCountryURL, probeTry = oldIPs, oldFB, oldC, oldTry })
+	oldIPs, oldFB, oldC, oldTry, oldFBTry := probeIPURLs, probeFBURL, probeCountryURL, probeTry, probeFBTry
+	probeIPURLs, probeFBURL, probeCountryURL, probeTry, probeFBTry = ips, fb, country, try, 2*try
+	t.Cleanup(func() {
+		probeIPURLs, probeFBURL, probeCountryURL, probeTry, probeFBTry = oldIPs, oldFB, oldC, oldTry, oldFBTry
+	})
 }
 
 // hits counts requests per path.
@@ -197,6 +199,9 @@ func TestProbeTimeoutSkipsToFacebook(t *testing.T) {
 			case <-r.Context().Done():
 			}
 			return
+		}
+		if r.URL.Path == "/fb" {
+			time.Sleep(300 * time.Millisecond) // slower than one IP try, within the Facebook limit
 		}
 		w.Write([]byte("1.2.3.4"))
 	}))

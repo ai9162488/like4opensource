@@ -175,7 +175,8 @@
   .stats div { padding: 10px 12px; }
   .stats div + div { border-left: 1px solid var(--ln); }
   .stats b { display: block; font-family: var(--f-display); font-size: 18px; font-weight: 600; }
-  .stats span { font-size: 11.5px; color: var(--mu); }
+  /* Block, so the line box is the label's own height (the mockup page renders in quirks mode). */
+  .stats span { display: block; font-size: 11.5px; color: var(--mu); }
   .stats .g b { color: var(--ok); }
   .stats .r b { color: var(--da); }
   .runmeta { display: flex; justify-content: space-between; color: var(--mu); font-size: 12px; margin-top: -8px; }
@@ -189,7 +190,7 @@
   .step button { width: 28px; height: 100%; text-align: center; color: var(--mu); border-radius: 7px; }
   .step button:hover:not(:disabled) { color: var(--tx); background: var(--s2); }
   .step button:disabled { opacity: .4; }
-  .step b { min-width: 46px; padding: 0 3px; text-align: center; font-family: var(--f-mono); font-weight: 500; border-inline: 1px solid var(--ln); line-height: 28px; }
+  .step b { min-width: 46px; text-align: center; font-family: var(--f-mono); font-weight: 500; border-inline: 1px solid var(--ln); line-height: 28px; }
   .kinds { display: flex; flex-wrap: wrap; gap: 6px; }
   .chip {
     height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--ln); display: inline-flex; align-items: center; gap: 6px;

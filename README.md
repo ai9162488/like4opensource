@@ -11,7 +11,17 @@ Get the latest installer or portable executable from the like4likes download pag
 
 The installer needs no administrator rights. It installs to `%LOCALAPPDATA%\Programs\Like4LikesTool`, adds a Start menu
 and a desktop shortcut, and can be removed from Windows "Installed apps". `Like4LikesTool-amd64-installer.exe /S`
-installs silently. The app needs the WebView2 runtime, which Windows 11 already includes.
+installs silently and then starts the app. The app needs the WebView2 runtime, which Windows 11 already includes.
+
+The app checks for a new version when it starts and every 6 hours. When one is out, a banner above the account list
+offers **Update now**: the app stops the accounts (jobs in hand finish first), installs the new version in the same
+folder and starts it again.
+
+### Uninstalling
+
+Uninstalling removes the app, its shortcuts and its entry in "Installed apps". It keeps your accounts and settings in
+`%APPDATA%\Like4LikesTool`, so a later install picks them up again. To remove them too, delete that folder after
+uninstalling (paste `%APPDATA%\Like4LikesTool` into the File Explorer address bar to open it).
 
 ## First run
 
@@ -39,7 +49,8 @@ IP address must start with `http://` or `socks5://`. Lines the app cannot read a
 
 - **Run all** starts every account that is ready; **Stop all** stops them.
 - Each row has its own start/stop button, so you can run a single account.
-- Choose which job types to do (Follow, Like page, Reactions, Comments, Shares) and the pace in the Run settings panel (accounts at once, delay between jobs, daily cap).
+- Choose which job types to do (Follow, Like page, Reactions, Comments, Shares) and the pace in the Run settings panel (accounts at once, delay between jobs, jobs per account each day).
+- Open an account to give it its own job types, daily limit or proxy.
 - The live feed shows each job and its result; the balance updates as like4likes credits tasks.
 
 ## Privacy

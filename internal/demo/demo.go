@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -456,7 +455,7 @@ func (d *Demo) Probe(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, e
 		return netx.ProbeResult{}, err
 	}
 	if !p.IsDirect() && p.User == "" && p.Host+":"+strconv.Itoa(p.Port) == badProxy {
-		return netx.ProbeResult{}, errors.New("The proxy did not answer.")
+		return netx.ProbeResult{}, errNoAnswer
 	}
 	ip, country := p.Host, countries[p.Host]
 	if p.IsDirect() {

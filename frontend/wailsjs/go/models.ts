@@ -233,6 +233,8 @@ export namespace main {
 	    // Go type: time
 	    blockUntil: any;
 	    feed: feed.Event[];
+	    refused: boolean;
+	    update?: selfupdate.Release;
 	
 	    static createFrom(source: any = {}) {
 	        return new UIState(source);
@@ -250,6 +252,8 @@ export namespace main {
 	        this.globalBlock = source["globalBlock"];
 	        this.blockUntil = this.convertValues(source["blockUntil"], null);
 	        this.feed = this.convertValues(source["feed"], feed.Event);
+	        this.refused = source["refused"];
+	        this.update = this.convertValues(source["update"], selfupdate.Release);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

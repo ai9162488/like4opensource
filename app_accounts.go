@@ -729,6 +729,50 @@ func (a *App) SetAccountKinds(uids []string, kinds []string) error {
 	return nil
 }
 
+// maxDailyCap is the highest per-account daily limit accepted.
+const maxDailyCap = 100000
+
+// SetAccountDailyCap sets the daily job limit of the given accounts: nil
+// follows the run settings, 0 means no limit. Running accounts restart so
+// the new limit applies at once.
+func (a *App) SetAccountDailyCap(uids []string, limit *int) error {
+	if limit != nil && (*limit < 0 || *limit > maxDailyCap) {
+		return fmt.Errorf("The daily limit must be between 0 (no limit) and %d.", maxDailyCap)
+	}
+	want := map[string]bool{}
+	for _, u := range uids {
+		want[u] = true
+	}
+	a.acctMu.Lock()
+	defer a.acctMu.Unlock()
+	live := a.liveSet()
+	accs, err := a.loadLocked()
+	if err != nil {
+		return err
+	}
+	var edited []string
+	for i := range accs {
+		if !want[accs[i].UID] {
+			continue
+		}
+		accs[i].DailyCap = nil
+		if limit != nil {
+			v := *limit
+			accs[i].DailyCap = &v
+		}
+		edited = append(edited, accs[i].UID)
+	}
+	if len(edited) == 0 {
+		return errors.New("Account not found.")
+	}
+	if err := a.saveLocked(accs); err != nil {
+		return err
+	}
+	a.restartLocked(live, nil, edited)
+	a.statusTh.kick()
+	return nil
+}
+
 // RecheckAccounts checks the login (through each account's proxy) of the
 // given accounts and saves what it finds. Fixed accounts become Ready;
 // unverified ones get their real id; accounts like4likes did not accept

@@ -32,6 +32,7 @@ type fakeRunner struct {
 	stopAll  int
 	listener func()
 	block    string
+	cleared  int
 }
 
 func (r *fakeRunner) Start(uids ...string) {
@@ -79,6 +80,13 @@ func (r *fakeRunner) GlobalBlock() (string, time.Time) {
 }
 
 func (r *fakeRunner) Wait() {}
+
+func (r *fakeRunner) ClearBlock() {
+	r.mu.Lock()
+	r.block = ""
+	r.cleared++
+	r.mu.Unlock()
+}
 
 func (r *fakeRunner) startedUIDs() []string {
 	r.mu.Lock()
@@ -251,6 +259,9 @@ func newHarness(t *testing.T) *harness {
 		WhoAmI:    h.who.fn,
 		Now:       func() time.Time { return h.now },
 		UI:        h.ui,
+		// Never the real update server (Connect starts the update check).
+		CheckUpdate: func(context.Context) (*selfupdate.Release, error) { return nil, nil },
+		InstallDir:  func() (string, error) { return "C:\\app", nil },
 	})
 	t.Cleanup(func() {
 		h.app.statusTh.stop()
@@ -674,8 +685,9 @@ func TestEventsAndConnect(t *testing.T) {
 	for i := 0; i < 50; i++ {
 		h.app.statusTh.kick()
 	}
+	// emitStatus sends status first, then global: wait for both.
 	deadline := time.Now().Add(2 * time.Second)
-	for len(h.ui.named(eventStatus)) == 0 && time.Now().Before(deadline) {
+	for (len(h.ui.named(eventStatus)) == 0 || len(h.ui.named(eventGlobal)) == 0) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if n := len(h.ui.named(eventStatus)); n < 1 || n > 2 {
@@ -766,8 +778,9 @@ func TestInstallUpdateStopsAccountsBeforeInstaller(t *testing.T) {
 		order = append(order, fmt.Sprintf("download(stopAll=%d)", h.eng.stopAll))
 		return "setup.exe", nil
 	}
-	h.app.d.RunInstaller = func(string) error {
-		order = append(order, fmt.Sprintf("install(stopAll=%d)", h.eng.stopAll))
+	h.app.d.InstallDir = func() (string, error) { return `C:\Users\Jo Doe\Like4LikesTool`, nil }
+	h.app.d.RunInstaller = func(path, dir string) error {
+		order = append(order, fmt.Sprintf("install(stopAll=%d,%s)", h.eng.stopAll, dir))
 		return nil
 	}
 	if err := h.app.InstallUpdate(); err == nil {
@@ -779,7 +792,7 @@ func TestInstallUpdateStopsAccountsBeforeInstaller(t *testing.T) {
 	if err := h.app.InstallUpdate(); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Join(order, " ") != "download(stopAll=0) install(stopAll=1)" || h.ui.quits != 1 || !h.app.quitting.Load() {
+	if strings.Join(order, " ") != `download(stopAll=0) install(stopAll=1,C:\Users\Jo Doe\Like4LikesTool)` || h.ui.quits != 1 || !h.app.quitting.Load() {
 		t.Errorf("order %v quits %d", order, h.ui.quits)
 	}
 }
@@ -833,7 +846,7 @@ func TestInstallerFailureRestartsAccounts(t *testing.T) {
 		return &selfupdate.Release{Version: "0.2.0"}, nil
 	}
 	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release) (string, error) { return "setup.exe", nil }
-	h.app.d.RunInstaller = func(string) error { return errors.New("blocked") }
+	h.app.d.RunInstaller = func(string, string) error { return errors.New("blocked") }
 	if _, err := h.app.CheckUpdate(); err != nil {
 		t.Fatal(err)
 	}

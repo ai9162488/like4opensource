@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -31,19 +33,24 @@ const (
 	eventStatus      = "status"
 	eventGlobal      = "global"
 	eventConfirmQuit = "confirm-quit"
+	// eventUpdate carries the newer release (null when there is none).
+	eventUpdate = "update"
 )
 
 // Timing of the app layer.
 const (
-	statusEvery     = 250 * time.Millisecond // at most 4 status events a second
-	persistEvery    = 2 * time.Second        // at most one state write every 2 s
-	profileEvery    = 60 * time.Second
-	apiTimeout      = 20 * time.Second
-	shutdownWait    = 20 * time.Second
+	statusEvery  = 250 * time.Millisecond // at most 4 status events a second
+	persistEvery = 2 * time.Second        // at most one state write every 2 s
+	profileEvery = 60 * time.Second
+	apiTimeout   = 20 * time.Second
+	// shutdownWait covers a job in hand: up to 20 s to finish on Facebook,
+	// then up to 20 s to report it, plus a margin.
+	shutdownWait    = 45 * time.Second
 	lookupTimeout   = 10 * time.Second
 	lookupParallel  = 8
 	installTimeout  = 10 * time.Minute
 	checkUpdateTime = 30 * time.Second
+	updateEvery     = 6 * time.Hour
 )
 
 // likeAPI is the part of the like4likes client the app and engine use.
@@ -61,6 +68,8 @@ type runner interface {
 	Snapshot() []engine.AccountStatus
 	OnChange(func())
 	GlobalBlock() (string, time.Time)
+	// ClearBlock forgets a DENIED / ACCOUNT_LOCKED stop (a new token).
+	ClearBlock()
 	Wait()
 }
 
@@ -101,8 +110,11 @@ type appDeps struct {
 	Probe          func(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, error)
 	CheckUpdate    func(ctx context.Context) (*selfupdate.Release, error)
 	DownloadUpdate func(ctx context.Context, rel *selfupdate.Release) (string, error)
-	RunInstaller   func(path string) error
-	Now            func() time.Time
+	// RunInstaller starts the downloaded installer silently into dir.
+	RunInstaller func(path, dir string) error
+	// InstallDir is the folder of the running app (where updates go).
+	InstallDir func() (string, error)
+	Now        func() time.Time
 	// UI is used as is when set; otherwise the Wails runtime once started.
 	UI ui
 }
@@ -119,6 +131,10 @@ type UIState struct {
 	GlobalBlock string         `json:"globalBlock"`
 	BlockUntil  time.Time      `json:"blockUntil"`
 	Feed        []feed.Event   `json:"feed"`
+	// Refused: like4likes refused the saved token (the connect screen says so).
+	Refused bool `json:"refused"`
+	// Update is the newer release found by the update check (nil when none).
+	Update *selfupdate.Release `json:"update"`
 }
 
 // GlobalView is the payload of the "global" event.
@@ -129,6 +145,7 @@ type GlobalView struct {
 	BlockUntil  time.Time      `json:"blockUntil"`
 	Running     bool           `json:"running"`
 	Today       vault.DayStats `json:"today"`
+	Refused     bool           `json:"refused"`
 }
 
 // AccountView is one account row: the saved account (secret masked, proxy
@@ -190,7 +207,8 @@ type App struct {
 	profMu    sync.Mutex
 	profile   l4l.Profile
 	connected bool
-	gen       int // bumped on Connect / Disconnect
+	refused   bool // disconnected because like4likes refused the token
+	gen       int  // bumped on Connect / Disconnect
 	meCancel  context.CancelFunc
 	// profileEvery is the balance refresh period (a field so tests can
 	// shorten it).
@@ -209,6 +227,10 @@ type App struct {
 
 	updMu   sync.Mutex
 	release *selfupdate.Release
+	// updateEvery is the period of the background update check (a field so
+	// tests can shorten it); updStarted keeps that check to one loop.
+	updateEvery time.Duration
+	updStarted  atomic.Bool
 }
 
 // NewApp opens the data directory and builds the app with real collaborators.
@@ -248,6 +270,9 @@ func newApp(d appDeps) *App {
 	if d.RunInstaller == nil {
 		d.RunInstaller = selfupdate.RunInstaller
 	}
+	if d.InstallDir == nil {
+		d.InstallDir = exeDir
+	}
 	a := &App{
 		d:     d,
 		store: d.Store,
@@ -258,6 +283,7 @@ func newApp(d appDeps) *App {
 		pend:  map[string]stateMark{},
 
 		profileEvery: profileEvery,
+		updateEvery:  updateEvery,
 	}
 	a.base, a.stopBase = context.WithCancel(context.Background())
 	a.lookups = newLookupCache(d.Now)
@@ -301,11 +327,12 @@ func (a *App) startup(ctx context.Context) {
 	a.profMu.Unlock()
 	if connected {
 		a.startProfileRefresh(true)
+		a.startUpdateChecks()
 	}
 }
 
 // shutdown stops every account (a job in hand is finished and reported,
-// waiting at most 20 s), saves the last states and closes the data store.
+// waiting at most 45 s), saves the last states and closes the data store.
 func (a *App) shutdown(context.Context) {
 	a.drain()
 	a.statusTh.stop()
@@ -316,7 +343,7 @@ func (a *App) shutdown(context.Context) {
 	a.store.Close()
 }
 
-// drain stops every account and waits (at most 20 s) for the loops to end.
+// drain stops every account and waits (at most 45 s) for the loops to end.
 func (a *App) drain() {
 	a.eng.StopAll()
 	done := make(chan struct{})
@@ -471,11 +498,13 @@ func (a *App) Connect(token string) (l4l.Profile, error) {
 	a.settings = set
 	a.setMu.Unlock()
 	a.api.set(c)
+	a.eng.ClearBlock() // a refused or locked token no longer applies
 	a.profMu.Lock()
-	a.profile, a.connected = p, true
+	a.profile, a.connected, a.refused = p, true, false
 	a.gen++
 	a.profMu.Unlock()
 	a.startProfileRefresh(false)
+	a.startUpdateChecks()
 	a.statusTh.kick()
 	return p, nil
 }
@@ -485,7 +514,7 @@ func (a *App) Connect(token string) (l4l.Profile, error) {
 func (a *App) Disconnect() {
 	a.eng.StopAll()
 	a.profMu.Lock()
-	a.connected, a.profile = false, l4l.Profile{}
+	a.connected, a.refused, a.profile = false, false, l4l.Profile{}
 	a.gen++
 	if a.meCancel != nil {
 		a.meCancel()
@@ -575,8 +604,8 @@ func (a *App) refreshProfile(ctx context.Context, gen int) {
 		if errors.As(err, &ae) && ae.Code == l4l.CodeDenied {
 			// The saved token was revoked: back to the connect screen.
 			a.profMu.Lock()
-			if a.gen == gen {
-				a.connected, a.profile = false, l4l.Profile{}
+			if a.gen == gen && a.connected {
+				a.connected, a.refused, a.profile = false, true, l4l.Profile{}
 			}
 			a.profMu.Unlock()
 			a.statusTh.kick()
@@ -589,12 +618,33 @@ func (a *App) refreshProfile(ctx context.Context, gen int) {
 
 // ---- state and events ----
 
+// refusedByEngine disconnects the app when the engine was stopped because
+// like4likes refused the token (DENIED), so the UI goes back to the connect
+// screen and asks for a new token. Accounts are already stopped.
+func (a *App) refusedByEngine(code string) {
+	if code != l4l.CodeDenied {
+		return
+	}
+	a.profMu.Lock()
+	defer a.profMu.Unlock()
+	if !a.connected {
+		return
+	}
+	a.connected, a.refused, a.profile = false, true, l4l.Profile{}
+	a.gen++
+	if a.meCancel != nil {
+		a.meCancel()
+		a.meCancel = nil
+	}
+}
+
 // State returns everything the main screen shows.
 func (a *App) State() UIState {
 	views, today, running := a.views()
 	code, until := a.eng.GlobalBlock()
+	a.refusedByEngine(code)
 	a.profMu.Lock()
-	p, connected := a.profile, a.connected
+	p, connected, refused := a.profile, a.connected, a.refused
 	a.profMu.Unlock()
 	set := a.currentSettings()
 	set.APIToken = maskToken(set.APIToken)
@@ -605,10 +655,14 @@ func (a *App) State() UIState {
 	if ev == nil {
 		ev = []feed.Event{}
 	}
+	a.updMu.Lock()
+	rel := a.release
+	a.updMu.Unlock()
 	return UIState{
 		Version: version, Connected: connected, Profile: p, Settings: set,
 		Accounts: views, Today: today, Running: running,
 		GlobalBlock: code, BlockUntil: until, Feed: ev,
+		Refused: refused, Update: rel,
 	}
 }
 
@@ -632,8 +686,9 @@ func (a *App) emitStatus() {
 	views, today, running := a.views()
 	a.emit(eventStatus, views)
 	code, until := a.eng.GlobalBlock()
+	a.refusedByEngine(code)
 	a.profMu.Lock()
-	g := GlobalView{Connected: a.connected, Profile: a.profile, GlobalBlock: code, BlockUntil: until, Running: running, Today: today}
+	g := GlobalView{Connected: a.connected, Profile: a.profile, GlobalBlock: code, BlockUntil: until, Running: running, Today: today, Refused: a.refused}
 	a.profMu.Unlock()
 	a.globalMu.Lock()
 	same := a.lastGlobal != nil && reflect.DeepEqual(*a.lastGlobal, g)
@@ -1054,6 +1109,7 @@ func (a *App) SaveSettings(s vault.Settings) error {
 // ---- proxy, updates and window ----
 
 // CheckProxy tests a proxy and returns its exit IP, country and latency.
+// Failures are one plain sentence (see probeMessage).
 func (a *App) CheckProxy(proxy string) (netx.ProbeResult, error) {
 	p, err := netx.ParseProxy(proxy)
 	if err != nil {
@@ -1061,7 +1117,65 @@ func (a *App) CheckProxy(proxy string) (netx.ProbeResult, error) {
 	}
 	ctx, cancel := context.WithTimeout(a.base, apiTimeout)
 	defer cancel()
-	return a.d.Probe(ctx, p)
+	res, err := a.d.Probe(ctx, p)
+	if err != nil {
+		a.store.Logger().Info("app: proxy test failed", "proxy", p.Label(), "err", err)
+		return netx.ProbeResult{}, errors.New(probeMessage(p, err))
+	}
+	return res, nil
+}
+
+// Proxy test messages.
+const (
+	msgProxyNoAnswer   = "The proxy did not answer."
+	msgProxyLogin      = "The proxy refused the login."
+	msgProxyNoInternet = "Could not reach the internet through this proxy."
+	msgDirectNoNet     = "Could not reach the internet from this computer."
+)
+
+// probeMessage turns a failed proxy test into a sentence for the user.
+func probeMessage(p netx.ProxySpec, err error) string {
+	if p.IsDirect() {
+		return msgDirectNoNet
+	}
+	var pe *netx.ProxyError
+	if errors.As(err, &pe) {
+		if pe.Status == http.StatusProxyAuthRequired {
+			return msgProxyLogin
+		}
+		return msgProxyNoInternet // the proxy answered but could not connect on
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		switch op.Op {
+		case "proxyconnect": // HTTP proxy: dialing or talking to the proxy failed
+			return msgProxyNoAnswer
+		case "socks connect":
+			var dial *net.OpError
+			if errors.As(op.Err, &dial) || isTimeout(op.Err) {
+				return msgProxyNoAnswer // the proxy itself could not be reached
+			}
+			if op.Err != nil && strings.Contains(strings.ToLower(op.Err.Error()), "authentication") {
+				return msgProxyLogin // the SOCKS5 user name / password step failed
+			}
+			return msgProxyNoInternet
+		}
+	}
+	if isTimeout(err) {
+		return msgProxyNoAnswer
+	}
+	return msgProxyNoInternet
+}
+
+func isTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // CheckUpdate returns the newer release, or nil when this is the latest.
@@ -1072,21 +1186,60 @@ func (a *App) CheckUpdate() (*selfupdate.Release, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.setRelease(rel)
+	return rel, nil
+}
+
+// setRelease keeps the result of an update check and tells the frontend
+// when it changed (the update banner).
+func (a *App) setRelease(rel *selfupdate.Release) {
 	a.updMu.Lock()
+	prev := a.release
 	a.release = rel
 	a.updMu.Unlock()
-	return rel, nil
+	same := (prev == nil) == (rel == nil) && (rel == nil || *prev == *rel)
+	if !same {
+		a.emit(eventUpdate, rel)
+	}
+}
+
+// startUpdateChecks checks for a newer release now and every 6 hours until
+// exit. It runs once per app (later calls do nothing); failures are only
+// logged.
+func (a *App) startUpdateChecks() {
+	if !a.updStarted.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		t := time.NewTicker(a.updateEvery)
+		defer t.Stop()
+		for {
+			if _, err := a.CheckUpdate(); err != nil && a.base.Err() == nil {
+				a.store.Logger().Info("app: update check failed", "err", err)
+			}
+			select {
+			case <-a.base.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 }
 
 // InstallUpdate downloads the release found by CheckUpdate and verifies
 // it, stops every account (a job in hand is finished and reported, at most
-// 20 s), starts the installer and quits.
+// 45 s), starts the installer into the app's folder and quits. The
+// installer waits until the app has exited, then starts the new version.
 func (a *App) InstallUpdate() error {
 	a.updMu.Lock()
 	rel := a.release
 	a.updMu.Unlock()
 	if rel == nil {
 		return errors.New("No update to install. Check for updates first.")
+	}
+	dir, err := a.d.InstallDir()
+	if err != nil {
+		return errors.New("Could not find the app folder for the update.")
 	}
 	ctx, cancel := context.WithTimeout(a.base, installTimeout)
 	defer cancel()
@@ -1099,7 +1252,7 @@ func (a *App) InstallUpdate() error {
 		wasLive = append(wasLive, uid)
 	}
 	a.drain()
-	if err := a.d.RunInstaller(path); err != nil {
+	if err := a.d.RunInstaller(path, dir); err != nil {
 		// No update after all: carry on where the user was.
 		if len(wasLive) > 0 && a.isConnected() {
 			a.eng.Start(wasLive...)
@@ -1108,6 +1261,18 @@ func (a *App) InstallUpdate() error {
 	}
 	a.QuitNow()
 	return nil
+}
+
+// exeDir is the folder of the running executable.
+func exeDir() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = real
+	}
+	return filepath.Dir(exe), nil
 }
 
 func downloadUpdate(ctx context.Context, rel *selfupdate.Release) (string, error) {

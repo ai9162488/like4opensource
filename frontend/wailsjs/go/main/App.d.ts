@@ -38,6 +38,8 @@ export function RunAll():Promise<void>;
 
 export function SaveSettings(arg1:vault.Settings):Promise<void>;
 
+export function SetAccountDailyCap(arg1:Array<string>,arg2:any):Promise<void>;
+
 export function SetAccountKinds(arg1:Array<string>,arg2:Array<string>):Promise<void>;
 
 export function SetProxy(arg1:Array<string>,arg2:string,arg3:string):Promise<void>;

@@ -431,6 +431,15 @@ func (r *Runner) GlobalBlock() (code string, until time.Time) {
 	return "", time.Time{}
 }
 
+// ClearBlock forgets a DENIED / ACCOUNT_LOCKED stop (e.g. after a new token
+// was connected). Accounts stay stopped until started again.
+func (r *Runner) ClearBlock() {
+	r.mu.Lock()
+	r.blockCode = ""
+	r.mu.Unlock()
+	r.changed()
+}
+
 func (r *Runner) changed() {
 	if !r.pending.CompareAndSwap(false, true) {
 		return

@@ -66,6 +66,10 @@ export function SaveSettings(arg1) {
   return window['go']['main']['App']['SaveSettings'](arg1);
 }
 
+export function SetAccountDailyCap(arg1, arg2) {
+  return window['go']['main']['App']['SetAccountDailyCap'](arg1, arg2);
+}
+
 export function SetAccountKinds(arg1, arg2) {
   return window['go']['main']['App']['SetAccountKinds'](arg1, arg2);
 }

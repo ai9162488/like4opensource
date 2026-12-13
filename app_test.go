@@ -154,6 +154,10 @@ type fakeUI struct {
 	mu     sync.Mutex
 	events []emitted
 	quits  int
+	// OpenFile answer.
+	pickPath string
+	pickErr  error
+	pickArgs []string
 }
 
 func (u *fakeUI) Emit(name string, data any) {
@@ -167,6 +171,13 @@ func (u *fakeUI) Quit() {
 	u.mu.Lock()
 	u.quits++
 	u.mu.Unlock()
+}
+
+func (u *fakeUI) OpenFile(title, filterName, pattern string) (string, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.pickArgs = []string{title, filterName, pattern}
+	return u.pickPath, u.pickErr
 }
 
 func (u *fakeUI) named(name string) []any {

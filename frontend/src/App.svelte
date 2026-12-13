@@ -8,10 +8,11 @@
   import DetailPanel from './components/DetailPanel.svelte';
   import PopoverHost from './components/PopoverHost.svelte';
   import ConfirmDialog from './components/ConfirmDialog.svelte';
+  import AddAccountsDialog from './components/AddAccountsDialog.svelte';
   import { errText } from './lib/api';
   import { askRemove } from './lib/actions';
   import { accounts, confirmQuit, focusUID, initStore, openPopover, route, selection, settings } from './lib/store';
-  import { confirmRequest, notice, shownSelection } from './lib/ui';
+  import { addDialog, confirmRequest, notice, shownSelection } from './lib/ui';
 
   let loadError = '';
 
@@ -19,7 +20,10 @@
   $: if ($settings) document.documentElement.dataset.theme = $settings.theme === 'light' ? 'light' : 'dark';
   $: focused = $focusUID ? $accounts.find((a) => a.uid === $focusUID) : undefined;
   // Leaving the main screen closes whatever was open on it.
-  $: if ($route !== 'main') openPopover.set(null);
+  $: if ($route !== 'main') {
+    openPopover.set(null);
+    addDialog.set(null);
+  }
 
   onMount(() => {
     initStore().catch((e) => (loadError = errText(e)));
@@ -30,11 +34,18 @@
     return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
 
+  // A file dropped outside the Add accounts dialog must not replace the page
+  // (the webview would open it); the dialog handles its own drops.
+  function noDrop(e: DragEvent): void {
+    e.preventDefault();
+    if (e.type === 'dragover' && !$addDialog && e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+  }
+
   // Del removes the selected accounts that are shown (like the bulk bar's
   // Remove), or the open one; Esc closes the details, then clears the
   // selection. Popovers and dialogs handle Esc first.
   function key(e: KeyboardEvent): void {
-    if ($route !== 'main' || $confirmRequest || $confirmQuit || typing(e.target)) return;
+    if ($route !== 'main' || $confirmRequest || $confirmQuit || $addDialog || typing(e.target)) return;
     if (e.key === 'Delete') {
       const uids = $shownSelection.length > 0 ? [...$shownSelection] : $focusUID ? [$focusUID] : [];
       if (uids.length > 0) {
@@ -49,7 +60,7 @@
   }
 </script>
 
-<svelte:window on:keydown={key} />
+<svelte:window on:keydown={key} on:dragover={noDrop} on:drop={noDrop} />
 
 <div class="app">
   <TitleBar full={$route === 'main'} />
@@ -66,6 +77,7 @@
       {/if}
     </div>
     <PopoverHost />
+    {#if $addDialog}<AddAccountsDialog mode={$addDialog} />{/if}
     {#if $notice}<div class="notice" role="status">{$notice}</div>{/if}
   {:else if loadError}
     <div class="fail" role="alert">{loadError}</div>

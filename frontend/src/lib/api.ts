@@ -58,6 +58,8 @@ export const api = {
     App.PreviewImport(text, format, custom, proxyMode, proxyList),
   addImported: (text: string, format: string, custom: string[], proxyMode: string, proxyList: string): Promise<AddSummary> =>
     App.AddImported(text, format, custom, proxyMode, proxyList),
+  /** Shows the system file picker; resolves to the file's text ("" when cancelled). */
+  pickImportFile: (): Promise<string> => App.PickImportFile(),
 
   /** Always pass the full settings object: missing fields would be saved as zero. */
   saveSettings: (s: Settings): Promise<void> => App.SaveSettings(s),

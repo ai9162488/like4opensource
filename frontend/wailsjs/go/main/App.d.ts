@@ -20,6 +20,8 @@ export function InstallUpdate():Promise<void>;
 
 export function Minimise():Promise<void>;
 
+export function PickImportFile():Promise<string>;
+
 export function PreviewImport(arg1:string,arg2:string,arg3:Array<string>,arg4:string,arg5:string):Promise<Array<main.PreviewLine>>;
 
 export function Profile():Promise<l4l.Profile>;

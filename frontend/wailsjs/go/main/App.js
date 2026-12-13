@@ -30,6 +30,10 @@ export function Minimise() {
   return window['go']['main']['App']['Minimise']();
 }
 
+export function PickImportFile() {
+  return window['go']['main']['App']['PickImportFile']();
+}
+
 export function PreviewImport(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['PreviewImport'](arg1, arg2, arg3, arg4, arg5);
 }

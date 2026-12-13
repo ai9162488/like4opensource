@@ -71,6 +71,8 @@ type ui interface {
 	Minimise()
 	ToggleMaximise()
 	Quit()
+	// OpenFile shows the system file picker; "" when the user cancels.
+	OpenFile(title, filterName, pattern string) (string, error)
 }
 
 // wailsUI forwards to the Wails runtime of a started app.
@@ -80,6 +82,12 @@ func (w wailsUI) Emit(name string, data any) { runtime.EventsEmit(w.ctx, name, d
 func (w wailsUI) Minimise()                  { runtime.WindowMinimise(w.ctx) }
 func (w wailsUI) ToggleMaximise()            { runtime.WindowToggleMaximise(w.ctx) }
 func (w wailsUI) Quit()                      { runtime.Quit(w.ctx) }
+func (w wailsUI) OpenFile(title, filterName, pattern string) (string, error) {
+	return runtime.OpenFileDialog(w.ctx, runtime.OpenDialogOptions{
+		Title:   title,
+		Filters: []runtime.FileFilter{{DisplayName: filterName, Pattern: pattern}},
+	})
+}
 
 // whoAmIFunc checks one login through one proxy.
 type whoAmIFunc func(ctx context.Context, kind fb.LoginKind, secret, ua string, proxy netx.ProxySpec) (fb.Identity, error)

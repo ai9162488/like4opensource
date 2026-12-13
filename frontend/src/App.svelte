@@ -11,7 +11,7 @@
   import { errText } from './lib/api';
   import { askRemove } from './lib/actions';
   import { accounts, confirmQuit, focusUID, initStore, openPopover, route, selection, settings } from './lib/store';
-  import { confirmRequest, notice } from './lib/ui';
+  import { confirmRequest, notice, shownSelection } from './lib/ui';
 
   let loadError = '';
 
@@ -30,12 +30,13 @@
     return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
 
-  // Del removes the selected accounts (or the open one); Esc closes the
-  // details, then clears the selection. Popovers and dialogs handle Esc first.
+  // Del removes the selected accounts that are shown (like the bulk bar's
+  // Remove), or the open one; Esc closes the details, then clears the
+  // selection. Popovers and dialogs handle Esc first.
   function key(e: KeyboardEvent): void {
     if ($route !== 'main' || $confirmRequest || $confirmQuit || typing(e.target)) return;
     if (e.key === 'Delete') {
-      const uids = $selection.size > 0 ? [...$selection] : $focusUID ? [$focusUID] : [];
+      const uids = $shownSelection.length > 0 ? [...$shownSelection] : $focusUID ? [$focusUID] : [];
       if (uids.length > 0) {
         e.preventDefault();
         openPopover.set(null);

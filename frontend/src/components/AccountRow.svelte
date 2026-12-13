@@ -142,7 +142,7 @@
   @media (max-width: 1199px) {
     .acc { grid-template-columns: 16px 36px minmax(0, 1.2fr) minmax(0, .75fr) minmax(0, 1.55fr) 70px; gap: 8px; padding: 10px; }
     .sth { gap: 4px; }
-    .sth .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    .sth .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; padding: 2px 7px; }
     .sth em { flex: none; }
   }
 </style>

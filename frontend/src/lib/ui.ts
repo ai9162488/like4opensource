@@ -94,5 +94,8 @@ export const waitNow = readable(Date.now(), (set) => {
   };
 });
 
+/** Selected accounts that are shown in the list (what the bulk bar acts on). */
+export const shownSelection = writable<string[]>([]);
+
 /** Sort order of the account list. */
 export const sortKey = writable<SortKey>('earned');

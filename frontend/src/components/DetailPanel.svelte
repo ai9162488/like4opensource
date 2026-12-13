@@ -150,7 +150,8 @@
   .dpa .run { height: 40px; font-size: 14px; flex: 1; border-radius: 10px; }
   .dpa .run.stop.open { background: var(--da); color: #fff; }
   .dpa .more { width: 40px; height: 40px; border-radius: 10px; }
-  .kv { display: flex; flex-direction: column; padding: 6px 16px; border-bottom: 1px solid var(--ln); margin: 0; flex: none; }
+  /* The mockup's <dl> keeps the browser's 1em margin above and below. */
+  .kv { display: flex; flex-direction: column; padding: 6px 16px; border-bottom: 1px solid var(--ln); margin: 13px 0; flex: none; }
   .kv div { display: grid; grid-template-columns: 88px 1fr; gap: 8px; padding: 7px 0; font-size: 12.5px; align-items: baseline; }
   .kv div + div { border-top: 1px dashed var(--ln); }
   .kv dt { color: var(--mu); }

@@ -1,19 +1,29 @@
 <script lang="ts">
   // Middle column: header, tabs, the search / bulk bar and the account rows
   // (scrolling inside their area, with a thin scrollbar and a bottom fade).
-  import { onDestroy, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import AccountRow from './AccountRow.svelte';
   import BulkBar from './BulkBar.svelte';
   import { TABS, SORTS, matches, sortAccounts, tabOf } from '../lib/accounts';
   import type { Tab } from '../lib/accounts';
   import { currencyLabel } from '../lib/money';
   import { accounts, focusUID, openPopover, profile, selection } from '../lib/store';
-  import { addDialog, checking, sortKey, togglePopover, waitNow } from '../lib/ui';
+  import { addDialog, checking, shownSelection, sortKey, togglePopover, waitNow } from '../lib/ui';
 
   let tab: Tab = 'all';
   let query = '';
   let sortBtn: HTMLButtonElement;
   let lastClicked: string | null = null;
+
+  // Below 1200 px the search box is too short for the full placeholder.
+  let narrow = false;
+  onMount(() => {
+    const mq = window.matchMedia('(max-width: 1199px)');
+    const set = () => (narrow = mq.matches);
+    set();
+    mq.addEventListener('change', set);
+    return () => mq.removeEventListener('change', set);
+  });
 
   $: counts = {
     all: $accounts.length,
@@ -27,6 +37,7 @@
     $sortKey,
   );
   $: picked = shown.filter((a) => $selection.has(a.uid));
+  $: shownSelection.set(picked.map((a) => a.uid));
   $: hidden = $selection.size - picked.length;
   $: allPicked = shown.length > 0 && picked.length === shown.length;
   $: cur = currencyLabel($profile.Currency);
@@ -148,7 +159,7 @@
         on:click={toggleAll}
       />
       <span class="bl">Select all</span>
-      <label class="search">⌕ <input bind:value={query} placeholder="Search name or UID" spellcheck="false" /></label>
+      <label class="search">⌕ <input bind:value={query} placeholder={narrow ? 'Search' : 'Search name or UID'} spellcheck="false" /></label>
       <span class="sp" />
       <button
         bind:this={sortBtn}

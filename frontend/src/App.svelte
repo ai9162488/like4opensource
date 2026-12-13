@@ -80,6 +80,10 @@
     background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
     background-size: 28px 28px;
   }
+  /* Below the mockup's 1200 px the right column gives 18 px to the account list. */
+  @media (max-width: 1199px) {
+    .body { grid-template-columns: 272px minmax(0, 1fr) 272px; }
+  }
   .fail { flex: 1; display: grid; place-items: center; color: var(--da); padding: 20px; text-align: center; }
   .notice {
     position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 60; max-width: 520px;

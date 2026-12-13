@@ -5,6 +5,7 @@
   import { createEventDispatcher } from 'svelte';
   import type { AccountView } from '../lib/api';
   import { askRemove, recheck, startAccounts, stopAccounts } from '../lib/actions';
+  import { PENDING } from '../lib/accounts';
   import { isRunnable, openPopover } from '../lib/store';
   import { togglePopover } from '../lib/ui';
 
@@ -21,7 +22,8 @@
 
   $: uids = picked.map((a) => a.uid);
   $: n = picked.length;
-  $: startable = picked.filter((a) => !a.active && isRunnable(a)).map((a) => a.uid);
+  // Under-review accounts are not started from here (their row shows ⏳).
+  $: startable = picked.filter((a) => !a.active && a.state !== PENDING && isRunnable(a)).map((a) => a.uid);
   $: stoppable = picked.filter((a) => a.active).map((a) => a.uid);
   $: startTitle =
     startable.length > 0 ? '' : stoppable.length === n ? `All ${n} are already running` : 'None of these accounts can start';

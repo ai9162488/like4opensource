@@ -94,11 +94,14 @@ export function pillText(a: AccountView, nowMs: number): string {
   return a.state || 'Ready';
 }
 
+/** "14s", "9m 05s", "42m", "9h 59m", "23h": at most 6 characters so the pill fits. */
 export function fmtWait(s: number): string {
   if (s < 60) return `${s}s`;
   const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
+  if (m < 10) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 10 ? `${h}h ${m % 60}m` : `${h}h`;
 }
 
 const REACTION_ICONS: Record<string, string> = {
@@ -158,13 +161,22 @@ export function avatarColour(uid: string): string {
   return AVATAR_COLOURS[h % AVATAR_COLOURS.length];
 }
 
-/** Proxy cell: an optional bold prefix and the rest. */
-export function proxyParts(a: AccountView): [string, string] {
+/** Full proxy text (detail panel, row tooltip). */
+export function proxyLong(a: AccountView): string {
   const label = a.proxyLabel || 'Direct';
-  if (label === 'Direct') return ['', 'Direct · your IP'];
-  const tail = a.state === 'Proxy failed' ? ' · not responding' : '';
-  if (label.startsWith('SOCKS5 · ')) return ['SOCKS5', label.slice(9) + tail];
-  return ['', label + tail];
+  if (label === 'Direct') return 'Direct · your IP';
+  return a.state === 'Proxy failed' ? `${label} · not responding` : label;
+}
+
+/**
+ * Proxy cell of a row: the host only, so an IPv4 proxy always fits (the
+ * type and "not responding" are in the tooltip and the status line);
+ * "Direct · your IP" as in the mockup when there is room.
+ */
+export function proxyShort(a: AccountView, compact = false): string {
+  const label = a.proxyLabel || 'Direct';
+  if (label === 'Direct') return compact ? 'Direct' : 'Direct · your IP';
+  return label.startsWith('SOCKS5 · ') ? label.slice(9) : label;
 }
 
 const STATUS_ORDER = ['Running', 'Waiting', 'Paused', 'Ready', PENDING, 'Token expired', 'Cookie expired', 'Checkpoint', 'Proxy failed', NOT_ACCEPTED, 'Off'];

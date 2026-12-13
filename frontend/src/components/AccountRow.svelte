@@ -2,12 +2,12 @@
   import { createEventDispatcher } from 'svelte';
   import type { AccountView } from '../lib/api';
   import {
-    avatarColour, dotClass, fixMode, initials, kindLabel, pillClass, pillText, proxyParts, rowAction, statusLine, PENDING,
+    avatarColour, dotClass, fixMode, initials, kindLabel, pillClass, pillText, proxyLong, proxyShort, rowAction, statusLine, PENDING,
   } from '../lib/accounts';
   import { fmtUSDC } from '../lib/money';
   import { startAccounts, stopAccounts } from '../lib/actions';
   import { openPopover } from '../lib/store';
-  import { togglePopover } from '../lib/ui';
+  import { narrow, togglePopover } from '../lib/ui';
 
   export let a: AccountView;
   export let selected = false;
@@ -22,7 +22,7 @@
   let fixBtn: HTMLButtonElement;
 
   $: action = rowAction(a);
-  $: px = proxyParts(a);
+  $: px = proxyShort(a, $narrow);
   $: running = a.state === 'Running';
   $: earned = a.earnedToday || 0;
   $: amount = earned > 0 ? fmtUSDC(earned, true) : a.state === PENDING ? '—' : fmtUSDC(0);
@@ -80,7 +80,7 @@
   </div>
   <div class="via">
     <span class="tag" class:ck={a.login === 'cookie'}>{a.login === 'cookie' ? 'COOKIE' : 'TOKEN'}</span>
-    <div class="px" title={px[0] ? `${px[0]} · ${px[1]}` : px[1]}>{#if px[0]}<b>{px[0]}</b> · {/if}{px[1]}</div>
+    <div class="px" title={proxyLong(a)}>{px}</div>
   </div>
   <div class="st">
     <div class="sth">
@@ -128,7 +128,6 @@
   .acc.focus .nm b { color: var(--prt); }
   .via { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
   .px { font-size: 11.5px; color: var(--mu); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .px b { color: var(--tx2); font-weight: 500; }
   .st { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
   .sth { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .sth em { font-style: normal; font-family: var(--f-mono); font-weight: 500; font-size: 12px; color: var(--tx); white-space: nowrap; }
@@ -140,9 +139,10 @@
   .act { display: flex; gap: 4px; justify-content: flex-end; min-width: 0; }
   /* Narrow window: give the status column the room it needs (same grid as the header). */
   @media (max-width: 1199px) {
-    .acc { grid-template-columns: 16px 36px minmax(0, 1.2fr) minmax(0, .75fr) minmax(0, 1.55fr) 70px; gap: 8px; padding: 10px; }
+    /* Floors fit the longest name / UID, an IPv4 proxy and the widest pill + amount. */
+    .acc { grid-template-columns: 16px 36px minmax(108px, 1fr) minmax(85px, .8fr) minmax(158px, 1.5fr) 70px; gap: 6px; padding: 10px; }
     .sth { gap: 4px; }
-    .sth .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; padding: 2px 7px; }
+    .sth .pill { flex: none; font-size: 11px; padding: 2px 7px; }
     .sth em { flex: none; }
   }
 </style>

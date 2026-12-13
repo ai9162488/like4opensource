@@ -50,6 +50,15 @@ export const confirmRequest = writable<ConfirmRequest | null>(null);
 /** Set by the Add accounts / Import file buttons; the add dialog reads it. */
 export const addDialog = writable<null | 'paste' | 'file'>(null);
 
+/** Window narrower than the mockup's 1200 px (compact labels). */
+export const narrow = readable(false, (set) => {
+  const mq = window.matchMedia('(max-width: 1199px)');
+  const update = () => set(mq.matches);
+  update();
+  mq.addEventListener('change', update);
+  return () => mq.removeEventListener('change', update);
+});
+
 /** Moves the node to <body> so scroll areas never clip it. */
 export function portal(node: HTMLElement): { destroy: () => void } {
   document.body.appendChild(node);

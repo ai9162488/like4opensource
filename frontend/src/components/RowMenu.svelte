@@ -11,7 +11,8 @@
   export let pop: PopState;
 
   $: broken = isProblem(a);
-  $: canStart = !broken && !a.active && isRunnable(a);
+  // Accounts under review start by themselves once approved (Run all).
+  $: canStart = !broken && !a.active && a.state !== PENDING && isRunnable(a);
 
   function close(): void {
     openPopover.set(null);
@@ -32,7 +33,7 @@
   {#if a.active}
     <button role="menuitem" on:click={() => run(() => stopAccounts([a.uid]))}>Stop</button>
   {:else if canStart}
-    <button role="menuitem" on:click={() => run(() => startAccounts([a.uid]))}>{a.state === PENDING ? 'Start (under review)' : 'Start'}</button>
+    <button role="menuitem" on:click={() => run(() => startAccounts([a.uid]))}>Start</button>
   {/if}
   <button role="menuitem" on:click={() => open('fix', 'login')}>Update token or cookie</button>
   <button role="menuitem" on:click={() => open('proxy')}>Set proxy</button>

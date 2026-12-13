@@ -11,6 +11,7 @@
   let err = '';
   let okBtn: HTMLButtonElement;
   let cancelBtn: HTMLButtonElement;
+  let dlg: HTMLDivElement;
 
   $: working = $accounts.filter((a) => a.active).length;
   $: quitReq = {
@@ -56,6 +57,15 @@
     if (e.key === 'Escape') {
       e.stopPropagation();
       cancel();
+    } else if (e.key === 'Tab' && dlg) {
+      // Keep the focus inside the dialog: Tab / Shift+Tab cycle its buttons.
+      const items = [...dlg.querySelectorAll<HTMLElement>('button:not(:disabled)')];
+      if (items.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const i = items.indexOf(document.activeElement as HTMLElement);
+      const next = i < 0 ? 0 : (i + (e.shiftKey ? -1 : 1) + items.length) % items.length;
+      items[next].focus();
     }
   }
 </script>
@@ -64,7 +74,7 @@
 
 {#if req}
   <div class="veil" data-keep-popover>
-    <div class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div bind:this={dlg} class="dlg" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title">
       <div class="dh"><h3 id="confirm-title">{req.title}</h3></div>
       <div class="dbody">
         <p>{req.text}</p>

@@ -3,7 +3,7 @@
   // today's earnings, login, proxy, job types and its recent jobs.
   import type { AccountView } from '../lib/api';
   import {
-    avatarColour, dotClass, fixMode, initials, isLoginDead, isProblem, jobLine, kindLabel, hhmm, pillClass, pillText, proxyParts,
+    avatarColour, dotClass, fixMode, initials, isLoginDead, isProblem, jobLine, kindLabel, hhmm, pillClass, pillText, proxyLong,
     statusLine, timeMs, NOT_ACCEPTED, PENDING,
   } from '../lib/accounts';
   import { startAccounts, stopAccounts } from '../lib/actions';
@@ -25,7 +25,6 @@
   $: cur = currencyLabel($profile.Currency);
   $: broken = isProblem(a);
   $: key = $openPopover?.key;
-  $: px = proxyParts(a);
   $: limit = a.dailyCap ?? $settings?.dailyCap ?? 0;
   $: own = (a.kinds || []).length > 0;
   $: kindsText = own ? KIND_CHIPS.filter((c) => chipOn(c, a.kinds)).map((c) => c.label).join(', ') || 'Custom' : 'Same as run settings';
@@ -74,6 +73,8 @@
         <button class="run stop" on:click={() => stopAccounts([a.uid])}>■&nbsp; Stop this account</button>
       {:else if broken}
         <button bind:this={runBtn} class="run stop" class:open={key === 'detail:fix'} on:click={() => open('detail:fix', 'fix', runBtn, fixMode(a))}>Fix this account</button>
+      {:else if a.state === PENDING}
+        <button class="run" disabled title="like4likes is reviewing this account">⏳&nbsp; Under review</button>
       {:else}
         <button class="run" disabled={!isRunnable(a)} on:click={() => startAccounts([a.uid])}>▶&nbsp; Start this account</button>
       {/if}
@@ -108,7 +109,7 @@
       <div>
         <dt>Proxy</dt>
         <dd>
-          <span class="pxv">{px[0] ? `${px[0]} · ` : ''}{px[1]}</span>
+          <span class="pxv">{proxyLong(a)}</span>
           <button bind:this={proxyBtn} class="fix" class:open={key === 'detail:proxy'} on:click={() => open('detail:proxy', 'proxy', proxyBtn)}>Change</button>
         </dd>
       </div>

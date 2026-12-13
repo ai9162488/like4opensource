@@ -79,9 +79,9 @@
     </div>
   {/each}
   <div class="fnote">
-    Proxy (optional): <b>ip:port · ip:port:user:pass · user:pass@ip:port · http:// · socks5://</b><br />
+    Proxy (optional): <b>ip:port · host:port:user:pass · user:pass@ip:port · http:// · socks5://</b><br />
     {#if format === 'auto'}
-      Host names need <b>http://</b> or <b>socks5://</b> · separators: <b>| ; , tab</b>
+      Other host-name forms need <b>http://</b> or <b>socks5://</b> · separators: <b>| ; , tab</b>
     {:else}
       Separators: <b>| tab</b>
     {/if}

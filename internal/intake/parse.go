@@ -180,10 +180,14 @@ func auto(s string) Line {
 // errProxy never echoes the field: it may hold a password.
 const errProxy = "The proxy is not valid. Use host:port, host:port:user:pass or http://host:port."
 
-// autoProxy decides whether a free-form field is a proxy. Without a scheme only
-// an IP address (IPv4 or bracketed IPv6) or localhost qualifies, so passwords
-// such as "my.pass:1234" or "abc@host.com:99" are never misread. Host names are
-// accepted only with an http:// or socks5:// prefix.
+// hostNameRe is a DNS host name with at least one dot and a letter TLD.
+var hostNameRe = regexp.MustCompile(`^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$`)
+
+// autoProxy decides whether a free-form field is a proxy. Without a scheme an
+// IP address (IPv4 or bracketed IPv6) or localhost qualifies in every form; a
+// host name only in the four-part host:port:user:pass form (no "@"), so
+// passwords such as "my.pass:1234" or "abc@host.com:99" are never misread.
+// Other host-name forms need an http:// or socks5:// prefix.
 func autoProxy(p string) (string, bool, error) {
 	scheme := strings.Contains(p, "://")
 	if !scheme && !strings.Contains(p, ":") {
@@ -196,10 +200,17 @@ func autoProxy(p string) (string, bool, error) {
 		}
 		return "", false, nil
 	}
-	if !scheme && spec.Host != "localhost" && net.ParseIP(spec.Host) == nil {
+	if !scheme && spec.Host != "localhost" && net.ParseIP(spec.Host) == nil && !hostNameProxy(p, spec) {
 		return "", false, nil
 	}
 	return spec.String(), true, nil
+}
+
+// hostNameProxy reports whether a scheme-less field is host:port:user:pass
+// with a host name (spec is the field already parsed).
+func hostNameProxy(p string, spec netx.ProxySpec) bool {
+	return strings.Count(p, ":") == 3 && !strings.ContainsAny(p, "@[]") &&
+		hostNameRe.MatchString(spec.Host) && spec.User != "" && spec.Pass != ""
 }
 
 func explicit(s string, roles []string) Line {

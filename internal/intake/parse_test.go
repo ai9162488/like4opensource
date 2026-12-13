@@ -237,3 +237,38 @@ func TestPasswordsAreNotProxies(t *testing.T) {
 		t.Errorf("explicit hostname proxy = %+v", l)
 	}
 }
+
+// Auto mode reads a host-name proxy without a scheme only in the four-part
+// host:port:user:pass form; every shorter or "@" form stays a password.
+func TestAutoHostNameProxy(t *testing.T) {
+	const ck = "c_user=100089441207733; xs=7%3Aabc"
+	l := Parse("100089441207733|pw|"+ck+"|"+tokA+"||sp01-vn114.example-proxy.com:10860:u:p", FormatAuto, nil)[0]
+	if l.Err != "" || l.Proxy != "http://u:p@sp01-vn114.example-proxy.com:10860" || l.Secret != tokA || l.Cookie != ck {
+		t.Errorf("appended hostname proxy = %+v", l)
+	}
+	l = Parse("100089441207733|pw|"+ck+"|"+tokA+"|sp01-vn114.example-proxy.com:10860:u:p", FormatAuto, nil)[0]
+	if l.Proxy != "http://u:p@sp01-vn114.example-proxy.com:10860" {
+		t.Errorf("hostname proxy after token = %+v", l)
+	}
+	for _, f := range []string{
+		"my.pass:1234", "Jess@2024", "abc@host.com:99", "user:pw@my.host:80",
+		"my.host.com:80",           // two parts: could be a password
+		"my.host.com:80:u",         // three parts
+		"my.host.com:99999:u:p",    // port out of range
+		"my.host.c0m:80:u:p",       // TLD must be letters
+		"my.host.c:80:u:p",         // TLD of one letter
+		"localhostish:80:u:p",      // no dot
+		"my_host.com:80:u:p",       // underscore
+		"a@my.host.com:80:u:p",     // "@"
+		"my.host.com:80::p",        // empty user
+		"my.host.com:80:u:p:extra", // five parts
+	} {
+		l := Parse("100089441207733|"+f+"|"+tokA, FormatAuto, nil)[0]
+		if l.Err != "" || l.Proxy != "" {
+			t.Errorf("%q misread: %+v", f, l)
+		}
+	}
+	if l := Parse(tokA+"|socks5://sp01.example-proxy.com:1080", FormatAuto, nil)[0]; l.Proxy != "socks5://sp01.example-proxy.com:1080" {
+		t.Errorf("scheme hostname proxy = %+v", l)
+	}
+}

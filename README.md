@@ -42,8 +42,9 @@ Press **Add accounts**, paste one account per line (or import a text/CSV file) a
 | Custom | choose a role for each column |
 
 Separators between columns can be `|`, `;`, `,` or a tab. The proxy is optional and can be written as `ip:port`,
-`ip:port:user:pass`, `user:pass@ip:port`, `http://...` or `socks5://...`. A proxy that uses a host name instead of an
-IP address must start with `http://` or `socks5://`. Lines the app cannot read are listed in the dialog with the reason.
+`host:port:user:pass`, `user:pass@ip:port`, `http://...` or `socks5://...`. A host name (instead of an IP address) is
+read without a prefix only in the `host:port:user:pass` form; other host-name forms must start with `http://` or
+`socks5://`. Lines the app cannot read are listed in the dialog with the reason.
 
 ## Running accounts
 

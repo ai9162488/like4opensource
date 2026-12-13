@@ -192,13 +192,22 @@ export function parseProxy(raw: string): ProxySpec | null {
   return { host, scheme };
 }
 
+/** Go hostNameRe: a DNS host name with at least one dot and a letter TLD. */
+const HOST_NAME = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
+
+/** Go hostNameProxy: a scheme-less host:port:user:pass with a host name. */
+function hostNameProxy(p: string, spec: ProxySpec): boolean {
+  const parts = p.trim().split(':');
+  return parts.length === 4 && !/[@[\]]/.test(p) && HOST_NAME.test(spec.host) && parts[2] !== '' && parts[3] !== '';
+}
+
 /** Go autoProxy: ok = the field is a proxy; bad = it tried to be one and failed. */
 function autoProxy(p: string): { ok: boolean; bad: boolean } {
   const scheme = p.includes('://');
   if (!scheme && !p.includes(':')) return { ok: false, bad: false };
   const spec = parseProxy(p);
   if (!spec) return { ok: false, bad: scheme };
-  if (!scheme && spec.host !== 'localhost' && !isIP(spec.host)) return { ok: false, bad: false };
+  if (!scheme && spec.host !== 'localhost' && !isIP(spec.host) && !hostNameProxy(p, spec)) return { ok: false, bad: false };
   return { ok: true, bad: false };
 }
 

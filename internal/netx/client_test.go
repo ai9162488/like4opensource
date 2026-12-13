@@ -59,3 +59,21 @@ func TestProbe(t *testing.T) {
 		t.Fatalf("unexpected result %+v", res)
 	}
 }
+
+func TestProxyConnectRejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusProxyAuthRequired)
+	}))
+	defer srv.Close()
+	p, _ := ParseProxy(strings.TrimPrefix(srv.URL, "http://"))
+	_, err := NewClient(p, 5*time.Second).Get("https://example.invalid/")
+	if err == nil || !IsNetFailure(err) {
+		t.Fatalf("407 on CONNECT must be a net failure, got %v", err)
+	}
+}
+
+func TestIsProxyRejection(t *testing.T) {
+	if !IsProxyRejection(&http.Response{StatusCode: 407}) || IsProxyRejection(&http.Response{StatusCode: 200}) || IsProxyRejection(nil) {
+		t.Fatal("IsProxyRejection wrong")
+	}
+}

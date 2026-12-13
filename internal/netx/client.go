@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -41,6 +42,12 @@ func NewClient(p ProxySpec, timeout time.Duration) *http.Client {
 			}
 		default:
 			tr.Proxy = http.ProxyURL(p.url())
+			tr.OnProxyConnectResponse = func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+				if res.StatusCode != http.StatusOK {
+					return &ProxyError{Status: res.StatusCode}
+				}
+				return nil
+			}
 		}
 	}
 	return &http.Client{Transport: tr, Timeout: timeout}

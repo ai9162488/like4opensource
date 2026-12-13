@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -54,19 +55,21 @@ func ParseProxy(s string) (ProxySpec, error) {
 		return ProxySpec{}, nil
 	}
 	spec := ProxySpec{Scheme: "http"}
+	schemeForm := false
 	if i := strings.Index(s, "://"); i >= 0 {
 		spec.Scheme = strings.ToLower(s[:i])
 		if spec.Scheme != "http" && spec.Scheme != "socks5" {
 			return ProxySpec{}, fmt.Errorf("unsupported proxy scheme %q", spec.Scheme)
 		}
-		s = s[i+3:]
+		s = strings.TrimSuffix(s[i+3:], "/")
+		schemeForm = true
 	}
 	hostPort, auth := s, ""
 	if i := strings.LastIndex(s, "@"); i >= 0 {
 		auth, hostPort = s[:i], s[i+1:]
 		u, p, _ := strings.Cut(auth, ":")
 		spec.User, spec.Pass = u, p
-		auth = ""
+		auth = "" // consumed; only host-side credentials may follow
 	}
 	var host, portStr string
 	switch {
@@ -101,8 +104,30 @@ func ParseProxy(s string) (ProxySpec, error) {
 	if host == "" {
 		return ProxySpec{}, errors.New("empty proxy host")
 	}
+	if schemeForm {
+		// String() percent-escapes credentials, so scheme:// input is decoded.
+		if u, err := url.PathUnescape(spec.User); err == nil {
+			spec.User = u
+		}
+		if p, err := url.PathUnescape(spec.Pass); err == nil {
+			spec.Pass = p
+		}
+	}
 	spec.Host, spec.Port = host, port
 	return spec, nil
+}
+
+// ProxyError is returned when an HTTP proxy refuses a CONNECT request.
+type ProxyError struct{ Status int }
+
+func (e *ProxyError) Error() string {
+	return "proxy refused CONNECT: status " + strconv.Itoa(e.Status)
+}
+
+// IsProxyRejection reports whether a plain-HTTP response is the proxy
+// demanding (or rejecting) credentials.
+func IsProxyRejection(resp *http.Response) bool {
+	return resp != nil && resp.StatusCode == http.StatusProxyAuthRequired
 }
 
 // IsNetFailure reports whether err is a transport-level failure (timeout,
@@ -112,6 +137,10 @@ func IsNetFailure(err error) bool {
 		return false
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var pe *ProxyError
+	if errors.As(err, &pe) {
 		return true
 	}
 	var opErr *net.OpError

@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
-	"net/http"
 	"testing"
-	"time"
 )
 
 func TestParseProxy(t *testing.T) {
@@ -24,6 +22,7 @@ func TestParseProxy(t *testing.T) {
 		{"user:p@ss@1.2.3.4:80", ProxySpec{"http", "1.2.3.4", 80, "user", "p@ss"}, false},
 		{"[2001:db8::1]:8080", ProxySpec{"http", "2001:db8::1", 8080, "", ""}, false},
 		{"", ProxySpec{}, false},
+		{"http://u:p@h.example:80/", ProxySpec{"http", "h.example", 80, "u", "p"}, false},
 		{"abc", ProxySpec{}, true},
 		{"1.2.3.4:99999", ProxySpec{}, true},
 		{"ftp://x:1", ProxySpec{}, true},
@@ -36,6 +35,12 @@ func TestParseProxy(t *testing.T) {
 		}
 		if err == nil && got != c.want {
 			t.Errorf("ParseProxy(%q) = %+v, want %+v", c.in, got, c.want)
+		}
+		if err == nil {
+			again, err := ParseProxy(got.String())
+			if err != nil || again != got {
+				t.Errorf("round trip %q -> %q = %+v, %v", c.in, got.String(), again, err)
+			}
 		}
 	}
 }
@@ -83,6 +88,3 @@ func TestPickBrowserUA(t *testing.T) {
 		t.Fatalf("pool too small: %d", len(uaPool))
 	}
 }
-
-var _ = http.StatusOK
-var _ = time.Second

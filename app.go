@@ -22,8 +22,8 @@ import (
 	"like4likes-tool/internal/vault"
 )
 
-// version is the app version (keep in step with wails.json productVersion).
-var version = "0.1.0"
+// version is the app version. Release builds set it with -ldflags "-X main.version=<x.y.z>"; local builds report "dev".
+var version = "dev"
 
 // Event names sent to the frontend.
 const (

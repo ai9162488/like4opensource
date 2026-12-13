@@ -2,6 +2,7 @@ package main
 
 import (
 	"embed"
+	"os"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -13,9 +14,13 @@ import (
 var assets embed.FS
 
 func main() {
-	app := NewApp()
+	app, err := NewApp()
+	if err != nil {
+		println("Error: cannot open the data folder:", err.Error())
+		os.Exit(1)
+	}
 
-	err := wails.Run(&options.App{
+	err = wails.Run(&options.App{
 		Title:     "Like4LikesTool",
 		Width:     1200,
 		Height:    720,
@@ -27,6 +32,8 @@ func main() {
 		},
 		BackgroundColour: &options.RGBA{R: 10, G: 11, B: 30, A: 255},
 		OnStartup:        app.startup,
+		OnBeforeClose:    app.beforeClose,
+		OnShutdown:       app.shutdown,
 		Bind: []interface{}{
 			app,
 		},

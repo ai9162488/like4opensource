@@ -1,0 +1,138 @@
+package demo
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"like4likes-tool/internal/fb"
+	"like4likes-tool/internal/l4l"
+	"like4likes-tool/internal/netx"
+	"like4likes-tool/internal/vault"
+)
+
+func TestEnabledOnlyWithOne(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "0": false, "true": false, "1": true} {
+		t.Setenv(EnvVar, v)
+		if got := Enabled(); got != want {
+			t.Errorf("%s=%q: Enabled() = %v, want %v", EnvVar, v, got, want)
+		}
+	}
+}
+
+func TestSeedWritesEveryState(t *testing.T) {
+	dir := t.TempDir()
+	store, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	d := New()
+	if err := d.Seed(store, dir); err != nil {
+		t.Fatal(err)
+	}
+	accs, err := store.LoadAccounts()
+	if err != nil || len(accs) != 24 {
+		t.Fatalf("accounts = %d, %v; want 24", len(accs), err)
+	}
+	states := map[string]bool{}
+	for _, a := range accs {
+		states[a.State] = true
+		if strings.HasPrefix(a.Secret, "EAA") || strings.Contains(a.Secret, "c_user") {
+			t.Errorf("%s: secret looks like a real login", a.UID)
+		}
+	}
+	for _, s := range []string{stReady, stPending, stNotAccepted, stTokenExpired, stCookieExpired, stCheckpoint, stProxyFailed} {
+		if !states[s] {
+			t.Errorf("no account in state %q", s)
+		}
+	}
+	set, _ := store.LoadSettings()
+	if set.APIToken == "" {
+		t.Error("settings have no API token, the demo would open on the connect screen")
+	}
+}
+
+func TestBackEnds(t *testing.T) {
+	d := New()
+	ctx := context.Background()
+	api := d.API()
+
+	// Under review ⇒ WAIT with the review reason.
+	_, err := api.FetchTasks(ctx, "100094770123981", []string{"follow"}, 1)
+	var ae *l4l.APIError
+	if !errors.As(err, &ae) || ae.Code != l4l.CodeWait {
+		t.Fatalf("pending account: err = %v, want WAIT", err)
+	}
+	// Nothing to do ⇒ EMPTY.
+	if _, err := api.FetchTasks(ctx, "61553208874419", []string{"follow"}, 1); !errors.As(err, &ae) || ae.Code != l4l.CodeEmpty {
+		t.Fatalf("empty account: err = %v, want EMPTY", err)
+	}
+
+	// Expired logins are refused until replaced; the bad proxy never answers.
+	if _, err := d.identity(secretOf(4, seeds[4]), netx.ProxySpec{}); !errors.Is(err, fb.ErrLoginDead) {
+		t.Errorf("expired login: err = %v", err)
+	}
+	if _, err := d.identity("a new login", netx.ProxySpec{}); err != nil {
+		t.Errorf("new login: err = %v", err)
+	}
+	bad, _ := netx.ParseProxy(badProxy)
+	if _, err := d.identity(secretOf(5, seeds[5]), bad); !netx.IsNetFailure(err) {
+		t.Errorf("bad proxy: err = %v, want a network failure", err)
+	}
+	if _, err := d.Probe(ctx, bad); err == nil {
+		t.Error("probe of the bad proxy worked")
+	}
+	good, _ := netx.ParseProxy("177.54.30.21:8080:marco:k29x")
+	if r, err := d.Probe(ctx, good); err != nil || r.Country != "BR" {
+		t.Errorf("probe = %+v, %v", r, err)
+	}
+
+	// A successful report adds the reward to the balance.
+	var tasks []l4l.Task
+	for i := 0; i < 50 && len(tasks) == 0; i++ {
+		tasks, _ = api.FetchTasks(ctx, "100089441207733", []string{"follow"}, 1)
+	}
+	if len(tasks) != 1 {
+		t.Fatal("no task handed out")
+	}
+	before, _ := api.Me(ctx)
+	if err := api.ReportTask(ctx, tasks[0].JobID, true, false); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := api.Me(ctx)
+	if got := after.Balance - before.Balance; got < 0.0059 || got > 0.0061 {
+		t.Errorf("balance grew by %.4f, want 0.0060", got)
+	}
+}
+
+func TestDirKeepsRecentFolders(t *testing.T) {
+	t.Setenv("TMP", t.TempDir())
+	t.Setenv("TEMP", os.Getenv("TMP"))
+	t.Setenv("TMPDIR", os.Getenv("TMP"))
+	busy, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for d, want := range map[string]bool{busy: true, stale: false, fresh: true} {
+		if _, err := os.Stat(d); (err == nil) != want {
+			t.Errorf("%s exists = %v, want %v", filepath.Base(d), err == nil, want)
+		}
+	}
+}

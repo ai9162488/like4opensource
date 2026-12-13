@@ -8,13 +8,21 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/windows"
+
+	"like4likes-tool/internal/demo"
 )
 
 //go:embed all:frontend/dist
 var assets embed.FS
 
 func main() {
-	app, err := NewApp()
+	var app *App
+	var err error
+	if demo.Enabled() {
+		app, err = newDemoApp()
+	} else {
+		app, err = NewApp()
+	}
 	if err != nil {
 		println("Error: cannot open the data folder:", err.Error())
 		os.Exit(1)

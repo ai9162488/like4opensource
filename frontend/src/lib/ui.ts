@@ -6,7 +6,7 @@ import { accounts, openPopover } from './store';
 import { timeMs } from './accounts';
 import type { SortKey } from './accounts';
 
-export type PopKind = 'menu' | 'fix' | 'proxy' | 'kinds' | 'settings' | 'sort';
+export type PopKind = 'menu' | 'fix' | 'proxy' | 'kinds' | 'cap' | 'settings' | 'sort';
 
 /**
  * The open popover. `key` names the button that opened it (that button is

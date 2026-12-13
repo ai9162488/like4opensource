@@ -2,7 +2,7 @@
 // (status, global, feed, confirm-quit).
 import { get, readable, writable } from 'svelte/store';
 import { api, errText, onEvent } from './api';
-import type { AccountView, DayStats, FeedEvent, GlobalView, Profile, Settings, UIState } from './api';
+import type { AccountView, DayStats, FeedEvent, GlobalView, Profile, Release, Settings, UIState } from './api';
 import { PROBLEM_STATES } from './kinds';
 import type { PopState } from './ui';
 
@@ -23,6 +23,10 @@ export const running = writable(false);
 /** When the current run started (client clock; the backend does not keep it). */
 export const runningSince = writable<number | null>(null);
 export const globalBlock = writable('');
+/** like4likes refused the saved token: the connect screen asks for a new one. */
+export const refused = writable(false);
+/** A newer release found by the update check (null when this is the latest). */
+export const update = writable<Release | null>(null);
 export const blockUntil = writable<string>('');
 export const selection = writable<Set<string>>(new Set());
 export const focusUID = writable<string | null>(null);
@@ -51,6 +55,7 @@ export function isRunnable(a: AccountView): boolean {
 let started = false;
 let statusSeq = 0;
 let globalSeq = 0;
+let updateSeq = 0;
 let feedBuffer: FeedEvent[] | null = null;
 let inflight: Promise<void> | null = null;
 
@@ -73,6 +78,10 @@ export async function initStore(): Promise<void> {
     feedEvents.update((list) => [ev, ...list].slice(0, FEED_CAP));
   });
   onEvent('confirm-quit', () => confirmQuit.set(true));
+  onEvent<Release | null>('update', (rel) => {
+    updateSeq++;
+    update.set(rel && rel.version ? rel : null);
+  });
 
   let day = dayKey(new Date());
   now.subscribe((d) => {
@@ -99,6 +108,7 @@ export function refresh(): Promise<void> {
 async function load(): Promise<void> {
   const s0 = statusSeq;
   const g0 = globalSeq;
+  const u0 = updateSeq;
   feedBuffer = [];
   let st: UIState;
   try {
@@ -111,6 +121,7 @@ async function load(): Promise<void> {
   feedBuffer = null;
 
   version.set(st.version || '');
+  if (updateSeq === u0) update.set(st.update && st.update.version ? st.update : null);
   if (savesPending === 0) settings.set(normalizeSettings(st.settings));
   if (statusSeq === s0) applyAccounts(st.accounts || []);
   if (globalSeq === g0) {
@@ -121,6 +132,7 @@ async function load(): Promise<void> {
       blockUntil: st.blockUntil,
       running: st.running,
       today: st.today,
+      refused: !!st.refused,
     });
   }
   // Events that arrived during the call go on top unless State() has them already.
@@ -157,6 +169,7 @@ function applyGlobal(g: GlobalView): void {
   blockUntil.set(g.blockUntil || '');
   today.set(normalizeDay(g.today));
   setRunning(!!g.running);
+  refused.set(!g.connected && !!g.refused);
   const r = get(route);
   if (!g.connected) route.set('connect');
   else if (r === 'loading') route.set('main');
@@ -247,6 +260,7 @@ export function saveSettings(patch: Partial<Settings>): Promise<void> {
 
 export async function disconnect(): Promise<void> {
   await api.disconnect();
+  refused.set(false);
   selection.set(new Set());
   focusUID.set(null);
   openPopover.set(null);

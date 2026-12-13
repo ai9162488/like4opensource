@@ -5,6 +5,7 @@
   import FixPopover from './FixPopover.svelte';
   import ProxyPopover from './ProxyPopover.svelte';
   import KindsPopover from './KindsPopover.svelte';
+  import CapPopover from './CapPopover.svelte';
   import SettingsPopover from './SettingsPopover.svelte';
   import { SORTS } from '../lib/accounts';
   import { accounts, openPopover } from '../lib/store';
@@ -44,6 +45,8 @@
         <ProxyPopover uids={picked.map((a) => a.uid)} />
       {:else if p.kind === 'kinds'}
         <KindsPopover {picked} bulk={!!p.bulk} />
+      {:else if p.kind === 'cap' && one}
+        <CapPopover a={one} />
       {:else if p.kind === 'settings'}
         <SettingsPopover />
       {:else if p.kind === 'sort'}

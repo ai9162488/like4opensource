@@ -3,12 +3,13 @@
   // check and the app version.
   import type { Release } from '../lib/api';
   import { api, errText } from '../lib/api';
-  import { disconnect, openPopover, profile, running, version } from '../lib/store';
+  import { disconnect, openPopover, profile, running, update, version } from '../lib/store';
   import { confirmRequest } from '../lib/ui';
 
   let checking = false;
   let installing = false;
-  let release: Release | null = null;
+  // A release already found by the background check shows at once.
+  let release: Release | null = $update;
   let upToDate = false;
   let err = '';
 

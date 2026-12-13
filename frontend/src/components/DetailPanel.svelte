@@ -3,7 +3,7 @@
   // today's earnings, login, proxy, job types and its recent jobs.
   import type { AccountView } from '../lib/api';
   import {
-    avatarColour, dotClass, fixMode, initials, isLoginDead, isProblem, jobLine, kindLabel, hhmm, pillClass, pillText, proxyLong,
+    avatarColour, dotClass, fixMode, initials, isProblem, needsLogin, jobLine, kindLabel, hhmm, pillClass, pillText, proxyLong,
     statusLine, timeMs, NOT_ACCEPTED, PENDING,
   } from '../lib/accounts';
   import { startAccounts, stopAccounts } from '../lib/actions';
@@ -21,6 +21,7 @@
   let loginBtn: HTMLButtonElement;
   let proxyBtn: HTMLButtonElement;
   let kindsBtn: HTMLButtonElement;
+  let capBtn: HTMLButtonElement;
 
   $: cur = currencyLabel($profile.Currency);
   $: broken = isProblem(a);
@@ -56,7 +57,7 @@
     return new Date(ms).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
   }
 
-  function open(k: string, kind: 'menu' | 'fix' | 'proxy' | 'kinds', anchor: HTMLElement, mode?: 'login' | 'proxy' | 'accept'): void {
+  function open(k: string, kind: 'menu' | 'fix' | 'proxy' | 'kinds' | 'cap', anchor: HTMLElement, mode?: 'login' | 'proxy' | 'accept'): void {
     togglePopover({ key: k, kind, anchor, uids: [a.uid], mode });
   }
 </script>
@@ -94,13 +95,16 @@
       </div>
       <div>
         <dt>Jobs today</dt>
-        <dd><span class="num">{a.jobsToday}</span> <small>done · {limit > 0 ? `limit ${limit}` : 'no limit'}</small></dd>
+        <dd>
+          <span class="num">{a.jobsToday}</span> <small>done · {limit > 0 ? `limit ${limit}` : 'no limit'}</small>
+          <button bind:this={capBtn} class="fix" class:open={key === 'detail:cap'} on:click={() => open('detail:cap', 'cap', capBtn)}>Change</button>
+        </dd>
       </div>
       <div>
         <dt>Login</dt>
         <dd>
           <span class="tag" class:ck={a.login === 'cookie'}>{a.login === 'cookie' ? 'COOKIE' : 'TOKEN'}</span>
-          {#if isLoginDead(a)}<small class="bad">{a.state.toLowerCase()}</small>
+          {#if needsLogin(a)}<small class="bad">{a.state.toLowerCase()}</small>
           {:else if checked}<small>works · checked {ago(checked, $now.getTime())}</small>
           {:else}<small>not checked yet</small>{/if}
           <button bind:this={loginBtn} class="fix" class:open={key === 'detail:login'} on:click={() => open('detail:login', 'fix', loginBtn, 'login')}>Update</button>

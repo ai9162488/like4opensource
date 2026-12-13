@@ -4,6 +4,7 @@
   import { onDestroy, tick } from 'svelte';
   import AccountRow from './AccountRow.svelte';
   import BulkBar from './BulkBar.svelte';
+  import UpdateBanner from './UpdateBanner.svelte';
   import { TABS, SORTS, matches, sortAccounts, tabOf } from '../lib/accounts';
   import type { SortKey, Tab } from '../lib/accounts';
   import type { AccountView } from '../lib/api';
@@ -144,6 +145,7 @@
 </script>
 
 <section class="mid">
+  <UpdateBanner />
   <div class="mh">
     <h3>Accounts<span>{$accounts.length}</span></h3>
     <span class="sp" />

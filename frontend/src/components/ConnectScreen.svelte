@@ -3,7 +3,7 @@
   import { api, errText, openURL, API_DOCS_URL, SIGNUP_URL } from '../lib/api';
   import type { Profile } from '../lib/api';
   import { fmtUSDC, currencyLabel } from '../lib/money';
-  import { route, refresh } from '../lib/store';
+  import { refused, route, refresh } from '../lib/store';
 
   let token = '';
   let show = false;
@@ -85,7 +85,8 @@
         />
         <button class="eye" class:on={show} title={show ? 'Hide token' : 'Show token'} aria-label={show ? 'Hide token' : 'Show token'} on:click={() => (show = !show)}>👁</button>
       </div>
-      {#if error}<div class="err" role="alert">{error}</div>{/if}
+      {#if error}<div class="err" role="alert">{error}</div>
+      {:else if $refused && !done}<div class="err" role="alert">Your like4likes token was refused. Paste a new one.</div>{/if}
     </div>
     {#if done}
       <div class="ok">✓<span>Connected as <b>{done.Username}</b> · balance <b>{fmtUSDC(done.Balance)} {currencyLabel(done.Currency)}</b></span></div>

@@ -21,6 +21,8 @@ export const SORTS: { id: SortKey; label: string }[] = [
 
 export const PENDING = 'Pending review';
 export const NOT_ACCEPTED = 'Not accepted';
+/** The login works but belongs to another Facebook account (fixed with a new login). */
+export const WRONG_ACCOUNT = 'Wrong account';
 const LOGIN_DEAD = new Set(['Token expired', 'Cookie expired', 'Checkpoint']);
 
 export function isProblem(a: AccountView): boolean {
@@ -29,6 +31,11 @@ export function isProblem(a: AccountView): boolean {
 
 export function isLoginDead(a: AccountView): boolean {
   return LOGIN_DEAD.has(a.state);
+}
+
+/** The account needs a new token or cookie: an expired login or someone else's. */
+export function needsLogin(a: AccountView): boolean {
+  return isLoginDead(a) || a.state === WRONG_ACCOUNT;
 }
 
 /** Which tab an account belongs to (the tabs other than All split the list). */
@@ -130,6 +137,7 @@ export function statusLine(a: AccountView): string {
     case 'Checkpoint': return 'Facebook asks to confirm this account';
     case 'Proxy failed': return a.note || 'The proxy did not answer';
     case NOT_ACCEPTED: return a.note || 'like4likes did not accept this account';
+    case WRONG_ACCOUNT: return a.note || 'This login belongs to another Facebook account';
     case PENDING: return a.note || 'like4likes is reviewing this account';
     case 'Waiting': return a.note || 'No jobs for this account right now';
     case 'Paused': return a.note || 'Paused';
@@ -179,7 +187,7 @@ export function proxyShort(a: AccountView, compact = false): string {
   return label.startsWith('SOCKS5 · ') ? label.slice(9) : label;
 }
 
-const STATUS_ORDER = ['Running', 'Waiting', 'Paused', 'Ready', PENDING, 'Token expired', 'Cookie expired', 'Checkpoint', 'Proxy failed', NOT_ACCEPTED, 'Off'];
+const STATUS_ORDER = ['Running', 'Waiting', 'Paused', 'Ready', PENDING, 'Token expired', 'Cookie expired', 'Checkpoint', WRONG_ACCOUNT, 'Proxy failed', NOT_ACCEPTED, 'Off'];
 
 export function sortAccounts(list: AccountView[], key: SortKey): AccountView[] {
   const byName = (a: AccountView, b: AccountView) => (a.name || a.uid).localeCompare(b.name || b.uid) || a.uid.localeCompare(b.uid);

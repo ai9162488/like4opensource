@@ -24,6 +24,8 @@ export interface GlobalView {
   blockUntil: string;
   running: boolean;
   today: DayStats;
+  /** like4likes refused the saved token (the connect screen says so). */
+  refused: boolean;
 }
 
 export const SIGNUP_URL = 'https://web.like4likes.com/register';
@@ -53,6 +55,8 @@ export const api = {
   checkProxy: (proxy: string): Promise<ProbeResult> => App.CheckProxy(proxy),
   updateSecret: (uid: string, secret: string): Promise<void> => App.UpdateSecret(uid, secret),
   setAccountKinds: (uids: string[], kinds: string[]): Promise<void> => App.SetAccountKinds(uids, kinds),
+  /** null follows the run settings; 0 means no limit. */
+  setAccountDailyCap: (uids: string[], cap: number | null): Promise<void> => App.SetAccountDailyCap(uids, cap),
 
   previewImport: (text: string, format: string, custom: string[], proxyMode: string, proxyList: string): Promise<PreviewLine[]> =>
     App.PreviewImport(text, format, custom, proxyMode, proxyList),
@@ -79,6 +83,6 @@ export function openURL(url: string): void {
   BrowserOpenURL(url);
 }
 
-export function onEvent<T = unknown>(name: 'feed' | 'status' | 'global' | 'confirm-quit', cb: (data: T) => void): () => void {
+export function onEvent<T = unknown>(name: 'feed' | 'status' | 'global' | 'confirm-quit' | 'update', cb: (data: T) => void): () => void {
   return EventsOn(name, cb);
 }

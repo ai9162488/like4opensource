@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import { fmtUSDC, currencyLabel } from '../lib/money';
   import { KIND_CHIPS, chipOn, toggleChip } from '../lib/kinds';
+  import { canCapDown as capDownOK, canCapUp as capUpOK, nextCap } from '../lib/cap';
   import type { KindChip } from '../lib/kinds';
   import {
     accounts, connected, globalBlock, isRunnable, now, profile, running, runningSince, saveSettings, settings, settingsError, today,
@@ -11,8 +12,6 @@
   // Job delay steps through these ranges (seconds); a saved range that is not
   // in the list steps to the nearest one below or above.
   const DELAYS: [number, number][] = [[3, 6], [5, 10], [8, 15], [10, 20], [15, 30], [20, 40], [30, 60], [60, 120]];
-  const CAP_STEP = 10;
-  const CAP_MAX = 500; // one step above this is "no limit" (0)
 
   $: ready = $accounts.filter(isRunnable).length;
   $: activeN = $accounts.filter((a) => a.active).length;
@@ -74,15 +73,10 @@
   }
 
   function stepCap(dir: -1 | 1): void {
-    if (!s) return;
-    const v = s.dailyCap;
-    let next: number;
-    if (dir < 0) next = v === 0 ? CAP_MAX : Math.max(CAP_STEP, Math.ceil(v / CAP_STEP) * CAP_STEP - CAP_STEP);
-    else next = v >= CAP_MAX ? 0 : Math.floor(v / CAP_STEP) * CAP_STEP + CAP_STEP;
-    saveSettings({ dailyCap: next });
+    if (s) saveSettings({ dailyCap: nextCap(s.dailyCap, dir) });
   }
-  $: canCapDown = !!s && (s.dailyCap === 0 || s.dailyCap > CAP_STEP);
-  $: canCapUp = !!s && s.dailyCap !== 0;
+  $: canCapDown = !!s && capDownOK(s.dailyCap);
+  $: canCapUp = !!s && capUpOK(s.dailyCap);
 
   function toggle(chip: KindChip): void {
     if (!s) return;

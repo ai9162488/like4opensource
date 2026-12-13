@@ -4,7 +4,7 @@
   import { onMount } from 'svelte';
   import type { AccountView, ProbeResult } from '../lib/api';
   import { api, errText } from '../lib/api';
-  import { isLoginDead, statusLine } from '../lib/accounts';
+  import { needsLogin, statusLine, WRONG_ACCOUNT } from '../lib/accounts';
   import { recheck } from '../lib/actions';
   import { openPopover } from '../lib/store';
 
@@ -19,7 +19,7 @@
   let field: HTMLInputElement | HTMLTextAreaElement;
 
   // Fixing a broken account saves and starts it; editing a healthy one saves.
-  $: fixing = mode === 'proxy' ? a.state === 'Proxy failed' : isLoginDead(a) || a.unverified;
+  $: fixing = mode === 'proxy' ? a.state === 'Proxy failed' : needsLogin(a) || a.unverified;
   $: name = a.name || a.uid;
   $: title =
     mode === 'accept' ? `Not accepted · ${name}` : mode === 'proxy' ? `${fixing ? 'Fix proxy' : 'Proxy'} · ${name}` : `${fixing ? 'Fix login' : 'Login'} · ${name}`;
@@ -31,6 +31,7 @@
       if (fixing) return `${statusLine(a).replace(/\.$/, '')}. Paste a new one.`;
       return 'Paste the proxy for this account, or leave it empty to use your own internet.';
     }
+    if (a.state === WRONG_ACCOUNT) return `${statusLine(a).replace(/\.$/, '')}. Paste the token or cookie of this account.`;
     if (a.state === 'Checkpoint') return 'Facebook asks to confirm this account. Confirm it in a browser, then paste a fresh token or cookie.';
     if (fixing) return `Facebook no longer accepts this ${a.login === 'cookie' ? 'cookie' : 'token'}. Paste a new token or cookie.`;
     return 'Paste a new token or cookie for this account.';

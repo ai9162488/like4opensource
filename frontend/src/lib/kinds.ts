@@ -30,4 +30,4 @@ export function toggleChip(chip: KindChip, kinds: string[] | null | undefined, o
 }
 
 /** Account states that need a fix before the account can run (mirrors stickyState in app.go). */
-export const PROBLEM_STATES = new Set(['Token expired', 'Cookie expired', 'Checkpoint', 'Proxy failed', 'Not accepted']);
+export const PROBLEM_STATES = new Set(['Token expired', 'Cookie expired', 'Checkpoint', 'Proxy failed', 'Not accepted', 'Wrong account']);

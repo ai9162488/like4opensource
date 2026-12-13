@@ -225,3 +225,77 @@ func TestSetAccountDailyCap(t *testing.T) {
 		t.Error("unknown account accepted")
 	}
 }
+
+// deniedAPI refuses every call with code.
+type deniedAPI struct {
+	fakeAPI
+	code string
+}
+
+func (d *deniedAPI) FetchTasks(context.Context, string, []string, int) ([]l4l.Task, error) {
+	return nil, &l4l.APIError{Code: d.code}
+}
+
+func (d *deniedAPI) ReportTask(context.Context, string, bool, bool) error {
+	return &l4l.APIError{Code: d.code}
+}
+
+func (d *deniedAPI) AddAccounts(context.Context, []string) (l4l.AddResult, error) {
+	return l4l.AddResult{}, &l4l.APIError{Code: d.code}
+}
+
+// A refusal of the old token (a job in hand reported after a new token was
+// connected) must not stop everything under the new token.
+func TestOldTokenRefusalIsNotGlobal(t *testing.T) {
+	for _, code := range []string{l4l.CodeDenied, l4l.CodeAccountLocked} {
+		s := &apiSwitch{}
+		old := &deniedAPI{code: code}
+		s.set(old)
+		var ae *l4l.APIError
+		if err := s.ReportTask(context.Background(), "j1", true, false); !errors.As(err, &ae) || ae.Code != code {
+			t.Fatalf("%s: current token's refusal hidden: %v", code, err)
+		}
+		// The new token is set while the old client's call is under way.
+		slow := &swapOnCall{deniedAPI: deniedAPI{code: code}, s: s, next: &fakeAPI{}}
+		s.set(slow)
+		if err := s.ReportTask(context.Background(), "j1", true, false); errors.As(err, &ae) || err == nil {
+			t.Fatalf("%s: old token's report error = %v, want a plain error", code, err)
+		}
+		s.set(slow)
+		if _, err := s.FetchTasks(context.Background(), "1", nil, 1); errors.As(err, &ae) {
+			t.Fatalf("%s: old token's fetch error = %v", code, err)
+		}
+		s.set(slow)
+		if _, err := s.AddAccounts(context.Background(), []string{"1"}); errors.As(err, &ae) {
+			t.Fatalf("%s: old token's add error = %v", code, err)
+		}
+		// Other errors pass through unchanged.
+		s.set(&swapOnCall{deniedAPI: deniedAPI{code: l4l.CodeBusy}, s: s, next: &fakeAPI{}})
+		if err := s.ReportTask(context.Background(), "j1", true, false); !errors.As(err, &ae) || ae.Code != l4l.CodeBusy {
+			t.Fatalf("BUSY changed: %v", err)
+		}
+	}
+}
+
+// swapOnCall answers like deniedAPI but switches s to next first, as a
+// Connect landing while the call is under way.
+type swapOnCall struct {
+	deniedAPI
+	s    *apiSwitch
+	next likeAPI
+}
+
+func (w *swapOnCall) FetchTasks(ctx context.Context, a string, k []string, n int) ([]l4l.Task, error) {
+	w.s.set(w.next)
+	return w.deniedAPI.FetchTasks(ctx, a, k, n)
+}
+
+func (w *swapOnCall) ReportTask(ctx context.Context, j string, ok, dead bool) error {
+	w.s.set(w.next)
+	return w.deniedAPI.ReportTask(ctx, j, ok, dead)
+}
+
+func (w *swapOnCall) AddAccounts(ctx context.Context, u []string) (l4l.AddResult, error) {
+	w.s.set(w.next)
+	return w.deniedAPI.AddAccounts(ctx, u)
+}

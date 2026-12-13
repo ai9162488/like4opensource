@@ -434,7 +434,8 @@ func (s *apiSwitch) FetchTasks(ctx context.Context, account string, kinds []stri
 	if c == nil {
 		return nil, &l4l.APIError{Code: l4l.CodeDenied}
 	}
-	return c.FetchTasks(ctx, account, kinds, limit)
+	t, err := c.FetchTasks(ctx, account, kinds, limit)
+	return t, s.stale(c, err)
 }
 
 func (s *apiSwitch) ReportTask(ctx context.Context, jobID string, success, dead bool) error {
@@ -442,7 +443,7 @@ func (s *apiSwitch) ReportTask(ctx context.Context, jobID string, success, dead 
 	if c == nil {
 		return &l4l.APIError{Code: l4l.CodeDenied}
 	}
-	return c.ReportTask(ctx, jobID, success, dead)
+	return s.stale(c, c.ReportTask(ctx, jobID, success, dead))
 }
 
 func (s *apiSwitch) AddAccounts(ctx context.Context, uids []string) (l4l.AddResult, error) {
@@ -450,7 +451,26 @@ func (s *apiSwitch) AddAccounts(ctx context.Context, uids []string) (l4l.AddResu
 	if c == nil {
 		return l4l.AddResult{}, &l4l.APIError{Code: l4l.CodeDenied}
 	}
-	return c.AddAccounts(ctx, uids)
+	res, err := c.AddAccounts(ctx, uids)
+	return res, s.stale(c, err)
+}
+
+// errOldToken replaces a token refusal that came back for a token which has
+// been replaced meanwhile (e.g. a job in hand reported with the old token
+// after the user connected a new one).
+var errOldToken = errors.New("like4likes refused the previous API token")
+
+// stale keeps an answer about an old token from stopping everything: DENIED
+// or ACCOUNT_LOCKED for client c is passed on only while c is still in use.
+func (s *apiSwitch) stale(c likeAPI, err error) error {
+	var ae *l4l.APIError
+	if err == nil || !errors.As(err, &ae) || (ae.Code != l4l.CodeDenied && ae.Code != l4l.CodeAccountLocked) {
+		return err
+	}
+	if s.get() != c {
+		return errOldToken
+	}
+	return err
 }
 
 // apiMessage turns a like4likes error into a sentence for the user.

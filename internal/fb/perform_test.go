@@ -149,7 +149,7 @@ func TestPerformReactFallsBackToGraphQL(t *testing.T) {
 		t.Fatalf("graphql query %v", q)
 	}
 	in := graphQLVars(t, gql)["input"].(map[string]any)
-	want := base64.StdEncoding.EncodeToString([]byte("feedback:123_456"))
+	want := base64.StdEncoding.EncodeToString([]byte("feedback:456"))
 	if in["feedback_id"] != want {
 		t.Fatalf("feedback_id %v want %s", in["feedback_id"], want)
 	}
@@ -311,6 +311,51 @@ func TestCommentOnUIDIsTargetGone(t *testing.T) {
 		if got.Outcome != TargetGone || got.Note != "post id is uid" {
 			t.Fatalf("%s: %+v", kind, got)
 		}
+	}
+}
+
+func TestIsProfileID(t *testing.T) {
+	for _, c := range []struct {
+		id   string
+		want bool
+	}{
+		{"100012345678901", true},     // 15 digits starting 1000
+		{"100012345678", false},       // 1000 prefix, wrong length
+		{"61550000000001", true},      // 14 digits starting 615
+		{"6155000000000", false},      // 615 prefix, 13 digits
+		{"1234567890", true},          // 10 digits
+		{"0123456789", false},         // 10 digits starting 0
+		{"3123456789", false},         // 10 digits starting 3
+		{"123456789", true},           // under 10 digits
+		{"4", true},                   // under 10 digits
+		{"1234567890123456", false},   // bare post id
+		{"987654321098765432", false}, // bare post id
+		{"12345678901", false},        // 11 digits
+		{"123_456", false},            // composite post id
+		{"pfbid02abc", false},         // not numeric
+		{"+12345", false},             // sign is not a digit
+		{"", false},
+	} {
+		if got := isProfileID(c.id); got != c.want {
+			t.Errorf("isProfileID(%q) = %v, want %v", c.id, got, c.want)
+		}
+	}
+}
+
+func TestCommentOnBarePostIDIsTried(t *testing.T) {
+	var calls atomic.Int32
+	f := newFakeFB(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"id":"1234567890123456_1"}`)
+	})
+	s := actionSession(LoginToken, trustedTestToken, f.hosts())
+	for _, kind := range []string{"commentfb", "share"} {
+		if got := s.Perform(context.Background(), kind, "1234567890123456", "hello"); got.Outcome != Done {
+			t.Fatalf("%s: %+v", kind, got)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("%d calls", calls.Load())
 	}
 }
 

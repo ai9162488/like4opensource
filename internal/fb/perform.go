@@ -66,8 +66,26 @@ func isReactionKind(kind string) bool {
 	return false
 }
 
-// reUIDLike matches an object id that is a bare profile id rather than a post.
-var reUIDLike = regexp.MustCompile(`^\d{5,20}$`)
+// isProfileID reports whether an all-digit object id has the shape of a
+// profile id rather than a post id: 15 digits starting "1000", 14 digits
+// starting "615", 10 digits not starting with 0 or 3, or fewer than 10
+// digits. Longer numeric ids (16+ digits, or 11-13 without those prefixes)
+// are post ids.
+func isProfileID(id string) bool {
+	if !reDigitsOnly.MatchString(id) {
+		return false
+	}
+	switch n := len(id); {
+	case n == 15 && strings.HasPrefix(id, "1000"):
+		return true
+	case n == 14 && strings.HasPrefix(id, "615"):
+		return true
+	case n == 10:
+		return id[0] != '0' && id[0] != '3'
+	default:
+		return n < 10
+	}
+}
 
 // Perform runs one task kind against objectID. text is the comment or
 // review text where the kind needs one.
@@ -92,7 +110,7 @@ func (s *Session) Perform(ctx context.Context, kind, objectID, text string) Resu
 		if s.Kind != LoginToken {
 			return Result{Failed, noteUnsupported}
 		}
-		if reUIDLike.MatchString(objectID) {
+		if isProfileID(objectID) {
 			return Result{TargetGone, "post id is uid"}
 		}
 		if kind == kindComment {

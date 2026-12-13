@@ -159,7 +159,8 @@ func (s *Session) subscribeCookie(ctx context.Context, id string) attempt {
 }
 
 // bareFeedbackID returns the post part of an all-digit "owner_post" id:
-// www GraphQL only accepts the bare post id inside feedback ids.
+// GraphQL (www and Graph host) only accepts the bare post id inside
+// feedback ids and rejects composites (error 1675002).
 func bareFeedbackID(id string) string {
 	i := strings.LastIndex(id, "_")
 	if i < 0 || i == len(id)-1 {

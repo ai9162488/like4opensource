@@ -179,7 +179,7 @@ func (s *Session) reactToken(ctx context.Context, id, reaction string) attempt {
 	vars := map[string]any{
 		"input": map[string]any{
 			"attribution_id_v2":     attribution("FeedFiltersFragment,native_newsfeed"),
-			"feedback_id":           encodeFeedbackID(id),
+			"feedback_id":           encodeFeedbackID(bareFeedbackID(id)),
 			"feedback_reaction_id":  reactionIDs[reaction],
 			"feedback_source":       "native_newsfeed",
 			"feedback_referrer":     "native_newsfeed",

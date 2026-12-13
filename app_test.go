@@ -419,7 +419,8 @@ func TestAddImportedUnknownUIDNotSent(t *testing.T) {
 	h.who.errs[tok(2)] = &net.OpError{Op: "dial", Err: errors.New("refused")}
 	h.who.errs[tok(3)] = fmt.Errorf("%w (190)", fb.ErrLoginDead)
 	h.api.res = l4l.AddResult{Invalid: []string{"100090000000001"}}
-	// line 3 starts with its uid, so the id is known although the login is dead
+	// line 3 starts with digits, but a digit field is only a guess: with a
+	// dead login the id stays unknown and nothing is sent for it.
 	text := tok(1) + "\n" + tok(2) + "\n100090000000003|" + tok(3)
 	sum, err := h.app.AddImported(text, "auto", nil, proxyModeLine, "")
 	if err != nil {
@@ -429,15 +430,18 @@ func TestAddImportedUnknownUIDNotSent(t *testing.T) {
 		t.Fatalf("added %d: %+v", sum.Added, sum.Lines)
 	}
 	sent := h.api.sent()
-	if strings.Join(sent, ",") != "100090000000001,100090000000003" {
+	if strings.Join(sent, ",") != "100090000000001" {
 		t.Errorf("sent %v", sent)
 	}
 	accs := h.accounts(t)
 	if accs["100090000000001"].State != engine.NotAccepted {
 		t.Errorf("invalid uid state %q", accs["100090000000001"].State)
 	}
-	if accs["100090000000003"].State != engine.TokenExpired {
-		t.Errorf("dead login state %q", accs["100090000000003"].State)
+	if _, ok := accs["100090000000003"]; ok {
+		t.Errorf("guessed id saved as the account id")
+	}
+	if ph3 := accs[placeholderUID(tok(3))]; ph3.State != engine.TokenExpired {
+		t.Errorf("dead login state %q", ph3.State)
 	}
 	ph := placeholderUID(tok(2))
 	acc, ok := accs[ph]
@@ -447,7 +451,7 @@ func TestAddImportedUnknownUIDNotSent(t *testing.T) {
 	if !strings.Contains(sum.Lines[1].Err, "not sent") || sum.Lines[1].Result != resultAdded || sum.Lines[1].Note == "" {
 		t.Errorf("line 2 = %+v", sum.Lines[1])
 	}
-	if sum.Lines[0].Err != "" || sum.Lines[2].Err != "" || sum.Skipped != 0 {
+	if sum.Lines[0].Err != "" || !strings.Contains(sum.Lines[2].Err, "not sent") || sum.Skipped != 0 {
 		t.Errorf("summary %+v", sum)
 	}
 	// The placeholder never runs, neither by Run all nor by Start.

@@ -159,11 +159,39 @@ func TestDuplicates(t *testing.T) {
 	if got[2].Err != "Duplicate of line 1" {
 		t.Errorf("same token: %q", got[2].Err)
 	}
-	if got[3].Err != "Duplicate of line 2" {
-		t.Errorf("same uid: %q", got[3].Err)
+	// A leading digit field is only a guess: it never makes a duplicate.
+	if got[3].Err != "" || got[3].UIDSure {
+		t.Errorf("guessed uid must not dedupe: %+v", got[3])
 	}
-	if got[4].Err != "" {
-		t.Errorf("tokB first valid use after errored dup: %q", got[4].Err)
+	if got[4].Err != "Duplicate of line 4" {
+		t.Errorf("same token as line 4: %q", got[4].Err)
+	}
+	// The same c_user twice is the same account.
+	other := strings.Replace(ck2, "xs=41", "xs=42", 1)
+	got = Parse(ck2+"\n"+other, FormatAuto, nil)
+	if got[1].Err != "Duplicate of line 1" {
+		t.Errorf("same c_user: %q", got[1].Err)
+	}
+}
+
+func TestUIDSureOnlyFromCookie(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		f    Format
+		uid  string
+		sure bool
+	}{
+		{"100089441207733|" + tokA, FormatAuto, "100089441207733", false},
+		{"100089441207733|x|y|" + ck2 + "|" + tokA, FormatShop, "100072318855102", true},
+		{"100089441207733|x|y||" + tokA, FormatShop, "100089441207733", false},
+		{ck4, FormatAuto, "61553208874419", true},
+		{tokA + "|" + ck2, FormatAuto, "100072318855102", true},
+		{tokA, FormatAuto, "", false},
+	} {
+		l := Parse(c.in, c.f, nil)[0]
+		if l.Err != "" || l.UIDHint != c.uid || l.UIDSure != c.sure {
+			t.Errorf("%q (%s) = hint %q sure %v err %q", c.in, c.f, l.UIDHint, l.UIDSure, l.Err)
+		}
 	}
 }
 

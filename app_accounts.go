@@ -98,12 +98,17 @@ type importItem struct {
 	dupOf    int // line number of an earlier line with the same account
 }
 
-// uid is the account id known for the line ("" when none).
+// uid is the account id known for the line ("" when none): the id Facebook
+// answered, else the cookie's c_user. A digit field of the line is only a
+// guess and is never used as the id.
 func (it *importItem) uid() string {
 	if it.checked && it.idErr == nil && it.id.UID != "" {
 		return it.id.UID
 	}
-	return it.line.UIDHint
+	if it.line.UIDSure {
+		return it.line.UIDHint
+	}
+	return ""
 }
 
 // proxyEntry is one line of a pasted proxy list.
@@ -166,7 +171,7 @@ func (a *App) planImport(text, format string, custom []string, mode, list string
 		if l.Err != "" {
 			continue
 		}
-		if secrets[l.Secret] || (l.UIDHint != "" && uids[l.UIDHint]) {
+		if secrets[l.Secret] || (l.UIDSure && uids[l.UIDHint]) {
 			it.already = true
 			continue
 		}
@@ -611,7 +616,7 @@ func (a *App) UpdateSecret(uid, secret string) error {
 		return errors.New("Paste a token or a cookie.")
 	}
 	placeholder := isPlaceholder(uid)
-	if !placeholder && line.UIDHint != "" && line.UIDHint != uid {
+	if !placeholder && line.UIDSure && line.UIDHint != uid {
 		return fmt.Errorf("This cookie belongs to another account (%s).", line.UIDHint)
 	}
 
@@ -663,7 +668,7 @@ func (a *App) UpdateSecret(uid, secret string) error {
 	cur.Login, cur.Secret = line.Login, line.Secret
 	state, _ := a.savedStateLocked(*cur)
 	var fixed []string
-	if loginDeadState(state) || (err == nil && state == engine.ProxyFailed) {
+	if loginDeadState(state) || (err == nil && (state == engine.ProxyFailed || state == engine.WrongAccount)) {
 		cur.State, cur.StateNote = "", ""
 		delete(a.pend, uid)
 		fixed = append(fixed, uid)
@@ -810,6 +815,16 @@ func (a *App) recheck(uids []string, start bool) {
 			} else {
 				ev.Note = "Re-check: " + note
 			}
+			events = append(events, ev)
+			continue
+		}
+		if !isPlaceholder(acc.UID) && r.id.UID != "" && r.id.UID != acc.UID {
+			// The login works but is someone else's: never send or run it.
+			acc.State, acc.StateNote = engine.WrongAccount, engine.WrongAccountNote(r.id.UID)
+			if live[acc.UID] {
+				stopUIDs = append(stopUIDs, acc.UID)
+			}
+			ev.Note = acc.State + ": " + acc.StateNote
 			events = append(events, ev)
 			continue
 		}

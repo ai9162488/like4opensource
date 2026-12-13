@@ -765,7 +765,7 @@ func keptState(s string) bool {
 
 func stickyState(s string) bool {
 	switch s {
-	case engine.TokenExpired, engine.CookieExpired, engine.Checkpoint, engine.ProxyFailed, engine.NotAccepted:
+	case engine.TokenExpired, engine.CookieExpired, engine.Checkpoint, engine.ProxyFailed, engine.NotAccepted, engine.WrongAccount:
 		return true
 	}
 	return false

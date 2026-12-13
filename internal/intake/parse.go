@@ -33,8 +33,13 @@ type Line struct {
 	Secret string // the token, or the cookie when there is no token
 	Cookie string // the cookie when the line has one (kept even next to a token)
 	Proxy  string // canonical netx.ProxySpec string; empty = direct
-	// UIDHint is the account id found in c_user or a leading digit field.
+	// UIDHint is the account id found in c_user or a digit field (a leading
+	// field in auto mode, the uid column in explicit formats).
 	UIDHint string
+	// UIDSure is true only when UIDHint comes from the cookie's c_user. A
+	// digit field is only a guess: callers must confirm it with a login
+	// check before trusting it.
+	UIDSure bool
 	Err     string
 }
 
@@ -64,12 +69,14 @@ func Parse(text string, f Format, custom []string) []Line {
 		l := parseLine(s, f, custom)
 		l.No, l.Raw = i+1, s
 		if l.Err == "" {
-			if n, ok := seenUID[l.UIDHint]; ok && l.UIDHint != "" {
+			// Only an id read from c_user can make two lines the same
+			// account; a guessed digit field never drops a line.
+			if n, ok := seenUID[l.UIDHint]; ok && l.UIDSure {
 				l.Err = fmt.Sprintf("Duplicate of line %d", n)
 			} else if n, ok := seenSecret[l.Secret]; ok {
 				l.Err = fmt.Sprintf("Duplicate of line %d", n)
 			} else {
-				if l.UIDHint != "" {
+				if l.UIDSure {
 					seenUID[l.UIDHint] = l.No
 				}
 				seenSecret[l.Secret] = l.No
@@ -269,7 +276,7 @@ func build(fl fields) Line {
 			cookieOK = fl.cookie
 		}
 		if c := cookieValue(fl.cookie, "c_user"); uidRe.MatchString(c) {
-			l.UIDHint = c
+			l.UIDHint, l.UIDSure = c, true
 		}
 	}
 	switch {

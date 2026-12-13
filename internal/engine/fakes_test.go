@@ -123,6 +123,10 @@ type fakeAPI struct {
 	reports  []reportCall
 	adds     [][]string
 	addRes   l4l.AddResult
+	// reportErr is returned by every ReportTask; reportBudget collects the
+	// time each report call was given.
+	reportErr    error
+	reportBudget []time.Duration
 }
 
 func (a *fakeAPI) FetchTasks(ctx context.Context, account string, kinds []string, limit int) ([]l4l.Task, error) {
@@ -159,7 +163,10 @@ func (a *fakeAPI) ReportTask(ctx context.Context, jobID string, success, dead bo
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.reports = append(a.reports, reportCall{jobID, success, dead})
-	return nil
+	if dl, ok := ctx.Deadline(); ok {
+		a.reportBudget = append(a.reportBudget, time.Until(dl))
+	}
+	return a.reportErr
 }
 
 func (a *fakeAPI) AddAccounts(ctx context.Context, uids []string) (l4l.AddResult, error) {
@@ -286,6 +293,24 @@ func newEnv(t *testing.T, accs ...vault.Account) *testEnv {
 		e.waitIdle()
 	})
 	return e
+}
+
+// captureStatus records the account's status at the start of every sleep
+// (i.e. while it waits) and returns a reader for the list.
+func (e *testEnv) captureStatus() func() []AccountStatus {
+	var mu sync.Mutex
+	var out []AccountStatus
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		st, _ := e.status(uid)
+		mu.Lock()
+		out = append(out, st)
+		mu.Unlock()
+	}
+	return func() []AccountStatus {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]AccountStatus(nil), out...)
+	}
 }
 
 func (e *testEnv) setSettings(f func(*vault.Settings)) {

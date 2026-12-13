@@ -83,6 +83,13 @@ func (r *Runner) runAccount(ctx context.Context, a *acctRun, h *runHandle, acc v
 			if r.d.Sleep(ctx, n.wait) != nil {
 				return
 			}
+			// The wait is over: drop the expired countdown so the account
+			// shows Queued / Running again instead of a stale wait.
+			r.update(a, h, func(s *AccountStatus) {
+				if !sticky(s.State) {
+					s.State, s.Note, s.WaitUntil = Ready, "", time.Time{}
+				}
+			})
 		}
 	}
 }
@@ -295,6 +302,9 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 		}
 		if aerr != nil {
 			r.log().Warn("engine: auto add failed", "uid", uid, "err", aerr)
+			if r.applyGlobal(aerr) {
+				return next{stop: true}
+			}
 		} else if has(res.Invalid, uid) {
 			return r.halt(a, h, NotAccepted, "like4likes rejected this account")
 		}
@@ -339,14 +349,16 @@ func (r *Runner) handleTask(ctx context.Context, a *acctRun, h *runHandle, lp *l
 
 	ev := feed.Event{UID: lp.acc.UID, Name: lp.name, Kind: t.Kind, Target: t.Target}
 	outcome := "failed"
-	if r.mono()-received > reportDeadline {
+	if left := reportDeadline - (r.mono() - received); left <= 0 {
 		// Too old: like4likes may have handed it to someone else already.
 		outcome, ev.Type, ev.Note = "skipped", feed.TypeSkipped, "Too late to report"
 	} else {
 		r.update(a, h, func(s *AccountStatus) { s.Progress = 0.9 })
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reportTimeout)
+		// The report call itself must also end inside the 10-minute window.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(reportTimeout, left))
 		err := r.d.API.ReportTask(rctx, t.JobID, res.Outcome == fb.Done, res.Outcome == fb.TargetGone)
 		cancel()
+		r.applyGlobal(err)
 		switch {
 		case skipNote != "":
 			outcome, ev.Type, ev.Note = "skipped", feed.TypeSkipped, skipNote
@@ -393,6 +405,23 @@ func (r *Runner) handleTask(ctx context.Context, a *acctRun, h *runHandle, lp *l
 		}
 	}
 	return next{delay: r.jobDelay()}
+}
+
+// applyGlobal applies the account-wide codes a report or add call can return:
+// DENIED / ACCOUNT_LOCKED stop everything (returns true), BUSY pauses everyone.
+func (r *Runner) applyGlobal(err error) bool {
+	var ae *l4l.APIError
+	if err == nil || !errors.As(err, &ae) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	switch ae.Code {
+	case l4l.CodeAccountLocked, l4l.CodeDenied:
+		r.blockAll(ae.Code)
+		return true
+	case l4l.CodeBusy:
+		r.pauseAll(r.d.Now().Add(ae.Wait()))
+	}
+	return false
 }
 
 func failNote(res fb.Result) string {

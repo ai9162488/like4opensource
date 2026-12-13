@@ -32,21 +32,25 @@ func durations(recs []sleepRec) []time.Duration {
 
 func TestEmptyWaits20s(t *testing.T) {
 	e := newEnv(t, acct("1001", fb.LoginToken))
+	during := e.captureStatus()
 	e.script("1001", apiErr(l4l.CodeEmpty, "avatar_missing", "name_not_english"))
 	e.r.Start("1001")
 
-	waitFor(t, "EMPTY wait", func() bool { return len(e.sleeper.forUID("1001")) >= 1 })
-	recs := e.sleeper.forUID("1001")
-	if recs[0].d != 20*time.Second {
-		t.Fatalf("sleep = %v, want 20s", recs[0].d)
-	}
 	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
-	st, _ := e.status("1001")
+	recs := e.sleeper.forUID("1001")
+	if len(recs) != 1 || recs[0].d != 20*time.Second {
+		t.Fatalf("sleeps = %v, want [20s]", durations(recs))
+	}
+	st := during()[0]
 	if st.State != Waiting || st.Note != "Add a profile picture; Use an English name" {
-		t.Fatalf("status = %q / %q", st.State, st.Note)
+		t.Fatalf("status while waiting = %q / %q", st.State, st.Note)
 	}
 	if !st.WaitUntil.Equal(recs[0].start.Add(20 * time.Second)) {
 		t.Fatalf("WaitUntil = %v, want %v", st.WaitUntil, recs[0].start.Add(20*time.Second))
+	}
+	// Once the wait is over the countdown is gone.
+	if st, _ := e.status("1001"); st.State != Running || !st.WaitUntil.IsZero() {
+		t.Fatalf("status after the wait = %q until %v", st.State, st.WaitUntil)
 	}
 }
 
@@ -71,6 +75,7 @@ func TestEmptyNotes(t *testing.T) {
 
 func TestWaitUsesRetryAfter(t *testing.T) {
 	e := newEnv(t, acct("1001", fb.LoginToken))
+	during := e.captureStatus()
 	e.script("1001",
 		func([]string) ([]l4l.Task, error) {
 			return nil, &l4l.APIError{Code: l4l.CodeWait, HTTP: 429, RetryAfter: 45 * time.Second}
@@ -83,19 +88,21 @@ func TestWaitUsesRetryAfter(t *testing.T) {
 	if len(got) != 2 || got[0] != 45*time.Second || got[1] != 30*time.Second {
 		t.Fatalf("sleeps = %v, want [45s 30s]", got)
 	}
-	if st, _ := e.status("1001"); st.State != Waiting {
-		t.Fatalf("state = %q, want Waiting", st.State)
+	for _, st := range during() {
+		if st.State != Waiting {
+			t.Fatalf("state while waiting = %q, want Waiting", st.State)
+		}
 	}
 }
 
 func TestUnderReviewSetsPending(t *testing.T) {
 	e := newEnv(t, acct("1001", fb.LoginToken))
+	during := e.captureStatus()
 	e.script("1001", apiErr(l4l.CodeWait, l4l.ReasonUnderReview))
 	e.r.Start("1001")
 	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("1001")) == 2 })
-	st, _ := e.status("1001")
-	if st.State != PendingReview {
-		t.Fatalf("state = %q, want %q", st.State, PendingReview)
+	if st := during()[0]; st.State != PendingReview || st.Note != "Under review" {
+		t.Fatalf("status = %q / %q, want %q", st.State, st.Note, PendingReview)
 	}
 	if got := durations(e.sleeper.forUID("1001")); len(got) != 1 || got[0] != 30*time.Second {
 		t.Fatalf("sleeps = %v, want [30s]", got)
@@ -390,6 +397,7 @@ func TestLoginDeadStates(t *testing.T) {
 
 func TestFailedTenTimesPauses30Min(t *testing.T) {
 	e := newEnv(t, acct("1001", fb.LoginToken))
+	during := e.captureStatus()
 	e.perform = func(context.Context, string, string, string) fb.Result { return fb.Result{Outcome: fb.Outcome(99)} }
 	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
 		if n >= 10 {
@@ -403,8 +411,8 @@ func TestFailedTenTimesPauses30Min(t *testing.T) {
 	if last := recs[len(recs)-1]; last.d != 30*time.Minute {
 		t.Fatalf("last sleep = %v, want 30m", last.d)
 	}
-	if st, _ := e.status("1001"); st.State != Paused {
-		t.Fatalf("state = %q, want %q", st.State, Paused)
+	if st := during(); st[len(st)-1].State != Paused {
+		t.Fatalf("state while paused = %q, want %q", st[len(st)-1].State, Paused)
 	}
 }
 
@@ -714,6 +722,7 @@ func TestKindsIntersectSupports(t *testing.T) {
 		a := acct("1001", fb.LoginCookie)
 		a.Kinds = []string{"commentfb"}
 		e := newEnv(t, a)
+		during := e.captureStatus()
 		e.r.Start("1001")
 		waitFor(t, "two waits", func() bool { return len(e.sleeper.forUID("1001")) >= 2 })
 		if n := len(e.api.fetchesFor("1001")); n != 0 {
@@ -722,7 +731,7 @@ func TestKindsIntersectSupports(t *testing.T) {
 		if d := e.sleeper.forUID("1001")[0].d; d != 60*time.Second {
 			t.Fatalf("sleep = %v, want 60s", d)
 		}
-		st, _ := e.status("1001")
+		st := during()[0]
 		if st.State != Waiting || st.Note != "No job types available for this account" {
 			t.Fatalf("status = %q / %q", st.State, st.Note)
 		}
@@ -760,4 +769,62 @@ func TestBadRequestContinues(t *testing.T) {
 			t.Fatalf("zero wait after an error: %v", durations(e.sleeper.forUID("1001")))
 		}
 	}
+}
+
+func TestReportBoundedByDeadline(t *testing.T) {
+	e := newEnv(t, acct("1001", fb.LoginToken))
+	e.perform = func(context.Context, string, string, string) fb.Result {
+		e.clock.AdvanceMono(10*time.Minute - 5*time.Second)
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.script("1001", task("j1", "follow", "1", 1))
+	e.r.Start("1001")
+	waitFor(t, "report", func() bool { return len(e.api.reportList()) == 1 })
+	e.api.mu.Lock()
+	budget := e.api.reportBudget
+	e.api.mu.Unlock()
+	if len(budget) != 1 || budget[0] > 5*time.Second || budget[0] <= 0 {
+		t.Fatalf("report budget = %v, want <= 5s", budget)
+	}
+}
+
+func TestReportErrorsApplyGlobally(t *testing.T) {
+	t.Run("denied", func(t *testing.T) {
+		e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+		e.api.reportErr = &l4l.APIError{Code: l4l.CodeDenied, HTTP: 401}
+		e.r.Start("B")
+		waitFor(t, "B fetching", func() bool { return len(e.api.fetchesFor("B")) == 1 })
+		e.script("A", task("j1", "follow", "1", 1))
+		e.r.Start("A")
+		e.waitIdle()
+		if c, _ := e.r.GlobalBlock(); c != l4l.CodeDenied {
+			t.Fatalf("GlobalBlock = %q, want DENIED", c)
+		}
+		ds, _ := e.store.DayStats(testStart.Format("2006-01-02"))
+		if ds.Done != 0 || ds.Skipped != 1 {
+			t.Fatalf("unreported job counted as earned: %+v", ds)
+		}
+	})
+	t.Run("busy", func(t *testing.T) {
+		e := newEnv(t, acct("A", fb.LoginToken))
+		e.api.reportErr = &l4l.APIError{Code: l4l.CodeBusy, HTTP: 503}
+		held := make(chan struct{})
+		var once sync.Once
+		e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+			if d > 30*time.Second { // the rest of the 60 s pause after the job delay
+				once.Do(func() { close(held) })
+				<-ctx.Done()
+			}
+		}
+		e.script("A", task("j1", "follow", "1", 1))
+		e.r.Start("A")
+		select {
+		case <-held:
+		case <-time.After(3 * time.Second):
+			t.Fatal("no 60s pause after a BUSY report")
+		}
+		if c, _ := e.r.GlobalBlock(); c != l4l.CodeBusy {
+			t.Fatalf("GlobalBlock = %q, want BUSY", c)
+		}
+	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"regexp"
+	"strconv"
 	"testing"
 )
 
@@ -84,7 +86,21 @@ func TestPickBrowserUA(t *testing.T) {
 	if ua == "" {
 		t.Fatal("empty UA")
 	}
-	if len(uaPool) < 20 {
-		t.Fatalf("pool too small: %d", len(uaPool))
+	// Every UA is a reduced Chrome-on-Windows UA of a current major.
+	re := regexp.MustCompile(`^Mozilla/5\.0 \(Windows NT 10\.0; Win64; x64\) AppleWebKit/537\.36 \(KHTML, like Gecko\) Chrome/(\d+)\.0\.0\.0 Safari/537\.36$`)
+	seen := map[int]bool{}
+	for _, u := range uaPool {
+		m := re.FindStringSubmatch(u)
+		if m == nil {
+			t.Fatalf("bad UA %q", u)
+		}
+		v, _ := strconv.Atoi(m[1])
+		if v < 142 || v > 147 {
+			t.Fatalf("UA major %d outside 142-147", v)
+		}
+		seen[v] = true
+	}
+	if len(seen) != 6 {
+		t.Fatalf("majors %v, want 142-147", seen)
 	}
 }

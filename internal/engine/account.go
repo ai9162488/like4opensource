@@ -241,16 +241,18 @@ func (r *Runner) rollDay(a *acctRun, h *runHandle, lp *loop, now time.Time) {
 	r.update(a, h, func(s *AccountStatus) { s.EarnedToday, s.JobsToday = earned, jobs })
 }
 
-// kindsFor = settings kinds ∩ what the login can do ∩ the account's own
-// list (when set), minus kinds blocked by Facebook. Order follows settings.
+// kindsFor = the account's own list when set (it replaces the settings list,
+// ruling R13), otherwise the settings list; ∩ what the login can do, minus
+// kinds blocked by Facebook. Order follows the chosen list.
 func (r *Runner) kindsFor(lp *loop, set vault.Settings, now time.Time) []string {
+	wanted := set.Kinds
+	if len(lp.acc.Kinds) > 0 {
+		wanted = lp.acc.Kinds
+	}
 	supported := fb.Supports(lp.acc.Login, lp.isPage)
-	out := make([]string, 0, len(set.Kinds))
-	for _, k := range set.Kinds {
+	out := make([]string, 0, len(wanted))
+	for _, k := range wanted {
 		if !has(supported, k) || has(out, k) {
-			continue
-		}
-		if len(lp.acc.Kinds) > 0 && !has(lp.acc.Kinds, k) {
 			continue
 		}
 		if until, ok := lp.blocked[k]; ok {

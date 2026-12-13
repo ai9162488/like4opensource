@@ -718,10 +718,22 @@ func TestKindsIntersectSupports(t *testing.T) {
 			t.Fatalf("kinds = %v, want [like]", k)
 		}
 	})
+	t.Run("account override replaces settings", func(t *testing.T) {
+		a := acct("1001", fb.LoginToken)
+		a.Kinds = []string{"commentfb"}
+		e := newEnv(t, a)
+		e.setSettings(func(s *vault.Settings) { s.Kinds = []string{"like", "follow"} })
+		e.r.Start("1001")
+		waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) == 1 })
+		if k := e.api.fetchesFor("1001")[0].kinds; fmt.Sprint(k) != "[commentfb]" {
+			t.Fatalf("kinds = %v, want [commentfb]", k)
+		}
+	})
 	t.Run("nothing left", func(t *testing.T) {
 		a := acct("1001", fb.LoginCookie)
 		a.Kinds = []string{"commentfb"}
 		e := newEnv(t, a)
+		e.setSettings(func(s *vault.Settings) { s.Kinds = []string{"like", "follow"} })
 		during := e.captureStatus()
 		e.r.Start("1001")
 		waitFor(t, "two waits", func() bool { return len(e.sleeper.forUID("1001")) >= 2 })

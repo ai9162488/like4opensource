@@ -51,6 +51,9 @@ type Session struct {
 	formToken string
 	// formFails counts consecutive loadFormToken calls that found no token.
 	formFails int
+	// pause waits between action retries; nil means a real, cancellable
+	// sleep. Tests replace it so retry loops run instantly.
+	pause func(ctx context.Context, d time.Duration) error
 }
 
 // NewSession builds a session. secret is the access token (LoginToken) or the

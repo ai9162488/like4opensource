@@ -137,6 +137,9 @@
   .sth { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
   .sth em { font-style: normal; font-family: var(--f-mono); font-weight: 500; font-size: 12px; color: var(--tx); white-space: nowrap; }
   .sth em.z { color: var(--mu); }
+  /* A long amount wins over a long pill: the pill ends in "…" (its title has the full state). */
+  .sth em { flex: none; }
+  .sth .pill { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .st small { font-size: 11.5px; color: var(--mu); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st small b { color: var(--tx2); font-weight: 500; }
   .prog { height: 3px; border-radius: 2px; background: var(--s2); overflow: hidden; }
@@ -148,7 +151,6 @@
     /* Floors fit the longest name / UID, an IPv4 proxy and the widest pill + amount. */
     .acc { grid-template-columns: 16px 36px minmax(108px, 1fr) minmax(85px, .8fr) minmax(158px, 1.5fr) 70px; gap: 6px; padding: 10px; }
     .sth { gap: 4px; }
-    .sth .pill { flex: none; font-size: 11px; padding: 2px 7px; }
-    .sth em { flex: none; }
+    .sth .pill { font-size: 11px; padding: 2px 7px; }
   }
 </style>

@@ -2095,7 +2095,7 @@ func TestSavedMandatoryWithoutTokenWaitsForConnect(t *testing.T) {
 // "Update now" downloads 0.1.2; meanwhile like4likes refuses the tool
 // (UPDATE_REQUIRED, 0.1.3 required) and the loops end. The automatic update
 // takes over: it installs 0.1.3 and the accounts that were running start
-// again after it.
+// again after it, without one the farmer stopped meanwhile.
 func TestUpdateNowHandsOverWhenUpdateModeStartsDuringDownload(t *testing.T) {
 	dir := seedDir(t, acc("1001"), acc("1002"))
 	eng := &fakeRunner{}
@@ -2119,6 +2119,7 @@ func TestUpdateNowHandsOverWhenUpdateModeStartsDuringDownload(t *testing.T) {
 		engine.AccountStatus{UID: "1002", State: engine.Ready},
 	)
 	e.app.onEngineChange()
+	e.app.StopAccounts([]string{"1002"}) // stopped by the farmer: not started again after the update
 	close(e.dlBlock)
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -2130,7 +2131,7 @@ func TestUpdateNowHandsOverWhenUpdateModeStartsDuringDownload(t *testing.T) {
 	if !strings.HasPrefix(inst, "setup-0.1.3.exe") {
 		t.Fatalf("installed %s", inst)
 	}
-	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001,1002" || rec.ToVersion != "0.1.3" {
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" || rec.ToVersion != "0.1.3" {
 		t.Fatalf("record %+v", rec)
 	}
 }

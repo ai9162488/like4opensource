@@ -32,6 +32,8 @@ type APIError struct {
 	HTTP       int
 	Reasons    []string
 	RetryAfter time.Duration
+	// Generation is the X-Tool-Version the refused request carried.
+	Generation string
 
 	cause error // underlying transport/decode error, if any
 }

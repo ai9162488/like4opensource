@@ -1264,12 +1264,25 @@ type recheckStub struct {
 	calls   int
 	changed bool
 	err     error
+	// answers, when set, are returned one per call (the last repeats).
+	answers []recheckAnswer
+	sent    []string
 }
 
-func (c *recheckStub) fn(ctx context.Context) (bool, error) {
+type recheckAnswer struct {
+	changed bool
+	err     error
+}
+
+func (c *recheckStub) fn(ctx context.Context, sent string) (bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.calls++
+	c.sent = append(c.sent, sent)
+	if len(c.answers) > 0 {
+		i := min(c.calls-1, len(c.answers)-1)
+		return c.answers[i].changed, c.answers[i].err
+	}
 	return c.changed, c.err
 }
 
@@ -1367,20 +1380,107 @@ func TestUpdateRequiredRecheckChangedRetriesWithoutUpdateMode(t *testing.T) {
 	}
 }
 
-func TestUpdateRequiredStillRefusedAfterRecheckEntersUpdateMode(t *testing.T) {
+func TestUpdateRequiredStillRefusedAsksRecheckAgain(t *testing.T) {
 	e := newEnv(t, acct("A", fb.LoginToken))
-	rc := &recheckStub{changed: true}
+	rc := &recheckStub{answers: []recheckAnswer{{changed: true}, {changed: false}}}
 	e.r.d.Recheck = rc.fn
 	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
 	e.r.Start("A")
 	select {
 	case <-e.r.UpdateIdle():
 	case <-time.After(3 * time.Second):
-		t.Fatal("no update mode: the loop would retry forever")
+		t.Fatal("no update mode")
 	}
 	e.waitIdle()
-	if rc.count() != 1 || len(e.api.fetchesFor("A")) != 2 {
-		t.Fatalf("recheck calls = %d, fetches = %d, want 1 and 2", rc.count(), len(e.api.fetchesFor("A")))
+	if rc.count() != 2 || len(e.api.fetchesFor("A")) != 2 {
+		t.Fatalf("recheck calls = %d, fetches = %d, want 2 and 2", rc.count(), len(e.api.fetchesFor("A")))
+	}
+}
+
+// Manifest ahead of what the server wants, then a re-check that cannot find
+// anything to install: no update mode, a 60 s back-off with the update code.
+func TestUpdateRequiredChangedThenErrorBacksOff(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{answers: []recheckAnswer{{changed: true}, {err: errors.New("no newer release")}}}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
+	var code string
+	e.sleeper.hook = func(ctx context.Context, uid string, d time.Duration) {
+		if d == 60*time.Second && code == "" {
+			code, _ = e.r.GlobalBlock()
+		}
+	}
+	e.r.Start("A")
+	waitFor(t, "third fetch", func() bool { return len(e.api.fetchesFor("A")) >= 3 })
+	if e.r.Updating() {
+		t.Fatal("update mode entered")
+	}
+	if got := durations(e.sleeper.forUID("A")); len(got) == 0 || got[0] != 60*time.Second {
+		t.Fatalf("sleeps = %v, want a 60 s back-off first", got)
+	}
+	if code != l4l.CodeUpdateRequired {
+		t.Fatalf("GlobalBlock during the back-off = %q, want %q", code, l4l.CodeUpdateRequired)
+	}
+}
+
+// A manifest that keeps changing is paced: three retries, then 60 s.
+func TestUpdateRequiredEndlessChangeIsPaced(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
+	e.r.Start("A")
+	waitFor(t, "fourth fetch", func() bool { return len(e.api.fetchesFor("A")) >= 4 })
+	if got := durations(e.sleeper.forUID("A")); len(got) == 0 || got[0] != 60*time.Second {
+		t.Fatalf("sleeps = %v, want 60 s after three changes", got)
+	}
+	if e.r.Updating() {
+		t.Fatal("update mode entered")
+	}
+}
+
+// The generation the refused request sent reaches Recheck.
+func TestUpdateRequiredPassesSentGeneration(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	e.script("A", func([]string) ([]l4l.Task, error) {
+		return nil, &l4l.APIError{Code: l4l.CodeUpdateRequired, Generation: "like4likes_1"}
+	}, apiErr(l4l.CodeEmpty))
+	e.r.Start("A")
+	waitFor(t, "recheck", func() bool { return rc.count() == 1 })
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.sent[0] != "like4likes_1" {
+		t.Fatalf("sent = %q", rc.sent[0])
+	}
+}
+
+// Update mode that begins while a cycle is still logging in: that cycle does
+// not fetch.
+func TestUpdateModeDuringLoginCheckSkipsFetch(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	in := make(chan struct{})
+	out := make(chan struct{})
+	e.mu.Lock()
+	e.whoami = func(uid string) (fb.Identity, error) {
+		close(in)
+		<-out
+		return fb.Identity{UID: uid}, nil
+	}
+	e.mu.Unlock()
+	e.r.Start("A")
+	<-in
+	e.r.enterUpdateMode()
+	close(out)
+	e.waitIdle()
+	if n := len(e.api.fetchesFor("A")); n != 0 {
+		t.Fatalf("fetched %d times after update mode began", n)
+	}
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateIdle never closed")
 	}
 }
 

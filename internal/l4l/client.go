@@ -95,7 +95,8 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return busy(0, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("X-Tool-Version", c.generation())
+	sent := c.generation()
+	req.Header.Set("X-Tool-Version", sent)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -129,7 +130,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 	if env.Error == "" {
 		return busy(resp.StatusCode, nil)
 	}
-	ae := &APIError{Code: env.Error, HTTP: resp.StatusCode, Reasons: env.Reasons}
+	ae := &APIError{Code: env.Error, HTTP: resp.StatusCode, Reasons: env.Reasons, Generation: sent}
 	if s := resp.Header.Get("Retry-After"); s != "" {
 		if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil && n > 0 {
 			if n >= int(maxRetryAfter/time.Second) {

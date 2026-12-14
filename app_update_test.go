@@ -470,25 +470,77 @@ func TestRecheckUpdate(t *testing.T) {
 	// Current release, no cached manifest (it sends like4likes_1): the
 	// manifest moves it to like4likes_2, the engine retries.
 	a := mk("0.1.2")
-	if changed, err := a.recheckUpdate(ctx); !changed || err != nil {
+	if changed, err := a.recheckUpdate(ctx, ""); !changed || err != nil {
 		t.Fatalf("current tool, no cache: %v %v", changed, err)
 	}
 	// Asked again with the new generation already sent: nothing newer exists.
-	if changed, err := a.recheckUpdate(ctx); changed || !errors.Is(err, errNoNewerRelease) {
+	if changed, err := a.recheckUpdate(ctx, "like4likes_2"); changed || !errors.Is(err, errNoNewerRelease) {
 		t.Fatalf("no newer release: %v %v", changed, err)
 	}
 	// Outdated tool: the generation cannot change, update mode.
 	b := mk("0.1.1")
-	if changed, err := b.recheckUpdate(ctx); changed || err != nil {
+	if changed, err := b.recheckUpdate(ctx, ""); changed || err != nil {
 		t.Fatalf("outdated tool: %v %v", changed, err)
 	}
 	// Offline: unknown without a saved manifest, update mode with one.
 	offline.Store(true)
 	c := mk("0.1.1")
-	if _, err := c.recheckUpdate(ctx); err == nil {
+	if _, err := c.recheckUpdate(ctx, ""); err == nil {
 		t.Fatal("offline, no manifest: want an error")
 	}
-	if changed, err := b.recheckUpdate(ctx); changed || err != nil {
+	if changed, err := b.recheckUpdate(ctx, ""); changed || err != nil {
 		t.Fatalf("offline, saved mandatory manifest: %v %v", changed, err)
+	}
+}
+
+// The startup check moved the manifest on after the refused request was
+// sent: the re-check answers "changed" from the generation that was sent,
+// without waiting or fetching.
+func TestRecheckUpdateComparesWithSentGeneration(t *testing.T) {
+	var fetches atomic.Int32
+	store, err := vault.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(appDeps{Store: store, Version: "0.1.2", UI: &fakeUI{},
+		FetchManifest: func(context.Context) (*selfupdate.Release, error) {
+			fetches.Add(1)
+			return manifestRel(), nil
+		},
+		NewRunner: func(engine.Deps) runner { return &fakeRunner{} }})
+	defer a.stopBase()
+	if _, err := a.CheckUpdate(); err != nil { // the startup check
+		t.Fatal(err)
+	}
+	fetches.Store(0)
+	changed, err := a.recheckUpdate(context.Background(), l4l.ToolAPI) // the refused request sent like4likes_1
+	if !changed || err != nil || fetches.Load() != 0 {
+		t.Fatalf("changed=%v err=%v fetches=%d", changed, err, fetches.Load())
+	}
+}
+
+// A cancelled context ends a hung manifest fetch at once.
+func TestRecheckUpdateHonoursContext(t *testing.T) {
+	store, err := vault.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(appDeps{Store: store, Version: "0.1.2", UI: &fakeUI{},
+		FetchManifest: func(ctx context.Context) (*selfupdate.Release, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		NewRunner: func(engine.Deps) runner { return &fakeRunner{} }})
+	defer a.stopBase()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { _, _ = a.recheckUpdate(ctx, l4l.ToolAPI); close(done) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recheck ignored the cancelled context")
 	}
 }

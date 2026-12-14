@@ -201,6 +201,12 @@ func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) 
 		return next{wait: until.Sub(now), state: Waiting, note: "like4likes is busy"}
 	}
 
+	if d := r.recheckPause(now); d > 0 {
+		return next{wait: d, state: Waiting, note: noteCheckingUpdate}
+	}
+	if r.Updating() { // update mode began during the login check
+		return next{stop: true}
+	}
 	epoch := r.fetchEpoch()
 	tasks, err := r.d.API.FetchTasks(ctx, lp.acc.UID, kinds, 1)
 	var ae *l4l.APIError
@@ -378,7 +384,7 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 		r.blockAll(ae.Code)
 		return next{stop: true}
 	case l4l.CodeUpdateRequired:
-		return r.updateRequired(ctx, epoch)
+		return r.updateRequired(ctx, epoch, ae.Generation)
 	}
 	// BAD_REQUEST, EXPIRED or unknown: log, drop the call, go on after a pause.
 	r.log().Warn("engine: fetch rejected", "uid", uid, "err", ae)

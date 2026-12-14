@@ -1220,8 +1220,11 @@ func isTimeout(err error) bool {
 }
 
 // CheckUpdate returns the newer release, or nil when this is the latest.
-func (a *App) CheckUpdate() (*selfupdate.Release, error) {
-	ctx, cancel := context.WithTimeout(a.base, checkUpdateTime)
+func (a *App) CheckUpdate() (*selfupdate.Release, error) { return a.checkUpdate(a.base) }
+
+// checkUpdate is CheckUpdate that also ends when ctx does.
+func (a *App) checkUpdate(parent context.Context) (*selfupdate.Release, error) {
+	ctx, cancel := context.WithTimeout(parent, checkUpdateTime)
 	defer cancel()
 	var rel *selfupdate.Release
 	if a.d.CheckUpdate != nil {
@@ -1251,15 +1254,24 @@ var errNoNewerRelease = errors.New("like4likes asked for an update but no newer 
 
 // recheckUpdate is the engine's Recheck: after UPDATE_REQUIRED it fetches the
 // manifest again and says whether the generation the client sends changed
-// (a retry can then succeed). changed=false with no error means this tool is
+// (a retry can then succeed) from the one the refused request sent ("" =
+// the current one). changed=false with no error means this tool is
 // outdated for good (update mode). An error means "cannot tell now", so the
 // engine backs off and asks again: a failed fetch is an error unless the
 // saved manifest already says this tool is below the minimum version, and an
 // unchanged generation without a newer release is an error too (nothing to
 // install, so update mode would never end).
-func (a *App) recheckUpdate(ctx context.Context) (bool, error) {
-	before := a.generation()
-	if _, err := a.CheckUpdate(); err != nil {
+func (a *App) recheckUpdate(ctx context.Context, sent string) (bool, error) {
+	before := sent
+	if before == "" {
+		before = a.generation()
+	}
+	// The manifest may already have moved on (the startup check) since the
+	// refused request was sent: no network needed.
+	if a.generation() != before {
+		return true, nil
+	}
+	if _, err := a.checkUpdate(ctx); err != nil {
 		if a.mandatory() {
 			return false, nil
 		}

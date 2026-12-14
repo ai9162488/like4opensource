@@ -47,13 +47,14 @@ type Deps struct {
 	Now       func() time.Time
 	Sleep     func(ctx context.Context, d time.Duration) error
 	Rand      *rand.Rand
-	// Recheck is asked after like4likes answered UPDATE_REQUIRED. It re-reads
+	// Recheck is asked after like4likes answered UPDATE_REQUIRED; sent is the
+	// generation the refused request carried ("" when unknown). It re-reads
 	// the release manifest and reports whether the generation the tool sends
 	// has changed, so one retry can succeed (changed=true). changed=false with
 	// no error means the tool really is outdated: update mode starts. A
 	// non-nil error means "could not tell": fetching backs off 60 s and tries
 	// again, no update mode. Nil Recheck: UPDATE_REQUIRED means update mode.
-	Recheck func(ctx context.Context) (changed bool, err error)
+	Recheck func(ctx context.Context, sent string) (changed bool, err error)
 }
 
 // Timing rules (spec §4–§6).
@@ -67,6 +68,7 @@ const (
 	noKindsWait    = 60 * time.Second
 	retryWait      = 30 * time.Second
 	recheckWait    = 60 * time.Second
+	maxRechecks    = 3 // "changed" answers in a row before a 60 s back-off
 	invalidWait    = 30 * time.Second
 	maxNetFails    = 3
 	maxFailStreak  = 10
@@ -105,9 +107,10 @@ type Runner struct {
 	inflight   int           // cycles that began before update mode (or none yet)
 	idle       chan struct{} // closed once updating and inflight == 0
 	idleClosed bool
-	atUpdate   []string // accounts running when update mode began
-	epoch      int      // counts Recheck answers "generation changed"
-	rechecked  bool     // the current epoch's retry has not yet succeeded
+	atUpdate   []string  // accounts running when update mode began
+	epoch      int       // counts Recheck answers "generation changed"
+	rechecks   int       // such answers since the last normal fetch answer
+	recheckEnd time.Time // no fetch before this (Recheck could not tell)
 
 	wg      sync.WaitGroup
 	randMu  sync.Mutex
@@ -542,54 +545,76 @@ func (r *Runner) fetchEpoch() int {
 func (r *Runner) fetchAnswered(epoch int) {
 	r.uMu.Lock()
 	if epoch == r.epoch {
-		r.rechecked = false
+		r.rechecks = 0
 	}
 	r.uMu.Unlock()
 }
 
+// recheckPause is how long fetching waits because Recheck could not tell
+// (zero when not).
+func (r *Runner) recheckPause(now time.Time) time.Duration {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	if r.recheckEnd.After(now) {
+		return r.recheckEnd.Sub(now)
+	}
+	return 0
+}
+
 // updateRequired handles an UPDATE_REQUIRED answer to a fetch that began in
-// the given epoch: re-check the manifest once; retry at once when the
-// generation changed; when the retry is refused too (or nothing changed),
-// start update mode, so there is never an endless retry loop.
-func (r *Runner) updateRequired(ctx context.Context, epoch int) next {
+// the given epoch and carried generation sent. Recheck decides every time:
+// generation changed => retry at once; unchanged => update mode; could not
+// tell => back off 60 s (GlobalBlock shows UPDATE_REQUIRED meanwhile). After
+// maxRechecks "changed" answers without a normal fetch answer in between the
+// retries are paced at 60 s, so a manifest that keeps changing cannot make a
+// tight loop.
+func (r *Runner) updateRequired(ctx context.Context, epoch int, sent string) next {
 	r.recheckMu.Lock()
 	defer r.recheckMu.Unlock()
 	if r.Updating() {
 		return next{stop: true}
 	}
 	r.uMu.Lock()
-	cur, retried := r.epoch, r.rechecked
+	cur := r.epoch
 	r.uMu.Unlock()
-	switch {
-	case epoch < cur: // sent before another account's re-check changed the generation
+	if epoch < cur { // sent before another account's re-check changed the generation
 		return next{}
-	case retried: // sent with the new generation and still refused
-		r.enterUpdateMode()
-		return next{stop: true}
-	case r.d.Recheck == nil:
+	}
+	if r.d.Recheck == nil {
 		r.enterUpdateMode()
 		return next{stop: true}
 	}
-	if until := r.pausedUntil(); until.After(r.d.Now()) {
-		return next{wait: until.Sub(r.d.Now()), state: Waiting, note: noteCheckingUpdate}
+	if d := r.recheckPause(r.d.Now()); d > 0 {
+		return next{wait: d, state: Waiting, note: noteCheckingUpdate}
 	}
-	changed, err := r.d.Recheck(ctx)
+	changed, err := r.d.Recheck(ctx, sent)
 	switch {
 	case ctx.Err() != nil:
 		return next{stop: true}
 	case err != nil:
 		r.log().Warn("engine: update re-check failed", "err", err)
-		r.pauseAll(r.d.Now().Add(recheckWait))
-		return next{wait: recheckWait, state: Waiting, note: noteCheckingUpdate}
+		return r.backOffRecheck()
 	case !changed:
 		r.enterUpdateMode()
 		return next{stop: true}
 	}
 	r.uMu.Lock()
 	r.epoch++
-	r.rechecked = true
+	r.rechecks++
+	slow := r.rechecks >= maxRechecks
 	r.uMu.Unlock()
+	if slow {
+		return r.backOffRecheck()
+	}
 	return next{}
+}
+
+func (r *Runner) backOffRecheck() next {
+	r.uMu.Lock()
+	r.recheckEnd = r.d.Now().Add(recheckWait)
+	r.uMu.Unlock()
+	r.changed()
+	return next{wait: recheckWait, state: Waiting, note: noteCheckingUpdate}
 }
 
 // GlobalBlock reports a condition affecting every account: DENIED or
@@ -604,6 +629,12 @@ func (r *Runner) GlobalBlock() (code string, until time.Time) {
 	}
 	if r.pauseUntil.After(now) {
 		return l4l.CodeBusy, r.pauseUntil
+	}
+	r.uMu.Lock()
+	end := r.recheckEnd
+	r.uMu.Unlock()
+	if end.After(now) {
+		return l4l.CodeUpdateRequired, end
 	}
 	return "", time.Time{}
 }

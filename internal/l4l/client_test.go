@@ -416,3 +416,17 @@ func TestToolVersionFollowsGeneration(t *testing.T) {
 		t.Fatalf("X-Tool-Version sent %v, want %v", seen, want)
 	}
 }
+
+func TestAPIErrorCarriesSentGeneration(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"ok":false,"error":"UPDATE_REQUIRED","reasons":["tool_outdated"]}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "tok")
+	c.Generation = func() string { return "like4likes_2" }
+	_, err := c.Me(context.Background())
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != CodeUpdateRequired || ae.Generation != "like4likes_2" {
+		t.Fatalf("err = %#v", err)
+	}
+}

@@ -16,6 +16,12 @@ import (
 // DefaultBaseURL is the production like4likes site.
 const DefaultBaseURL = "https://web.like4likes.com"
 
+// ToolAPI names this generation of the tool. It is sent as X-Tool-Version
+// on every like4likes call; the server hands out tasks only to generations
+// it still accepts. Change it only for a release that must stop older
+// builds, together with the ToolApi key in build/windows/installer/project.nsi.
+const ToolAPI = "like4likes_1"
+
 const (
 	addChunk      = 1000
 	maxRetryAfter = 5 * time.Minute
@@ -86,6 +92,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return busy(0, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("X-Tool-Version", ToolAPI)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")

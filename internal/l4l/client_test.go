@@ -41,6 +41,9 @@ func TestAuthHeaderExact(t *testing.T) {
 		if _, ok := r.Header["X-Api-Version"]; ok {
 			t.Error("X-Api-Version must not be sent")
 		}
+		if got := r.Header.Values("X-Tool-Version"); len(got) != 1 || got[0] != "like4likes_1" {
+			t.Errorf("%s X-Tool-Version = %q", r.URL.Path, got)
+		}
 		if r.Method == http.MethodPost && r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("Content-Type = %q", r.Header.Get("Content-Type"))
 		}
@@ -49,8 +52,10 @@ func TestAuthHeaderExact(t *testing.T) {
 	defer srv.Close()
 	c := New(srv.URL, "tok123")
 	c.Me(context.Background())
+	c.FetchTasks(context.Background(), "1", nil, 1)
 	c.ReportTask(context.Background(), "j", true, false)
-	if calls != 2 {
+	c.AddAccounts(context.Background(), []string{"1"})
+	if calls != 4 {
 		t.Fatalf("calls = %d", calls)
 	}
 }

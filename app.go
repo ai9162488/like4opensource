@@ -50,7 +50,7 @@ const (
 	lookupParallel  = 8
 	installTimeout  = 10 * time.Minute
 	checkUpdateTime = 30 * time.Second
-	updateEvery     = 6 * time.Hour
+	updateEvery     = 30 * time.Minute
 )
 
 // likeAPI is the part of the like4likes client the app and engine use.
@@ -1224,7 +1224,7 @@ func (a *App) setRelease(rel *selfupdate.Release) {
 	}
 }
 
-// startUpdateChecks checks for a newer release now and every 6 hours until
+// startUpdateChecks checks for a newer release now and every 30 minutes until
 // exit. It runs once per app (later calls do nothing); failures are only
 // logged.
 func (a *App) startUpdateChecks() {

@@ -101,9 +101,21 @@ jobs:
           name: windows-build
           path: dist
 
+      - name: Name the installer
+        working-directory: dist
+        run: |
+          shopt -s nullglob
+          files=(*installer*.exe)
+          if [[ ${#files[@]} -ne 1 ]]; then
+            echo "Expected exactly one installer in dist, found ${#files[@]}" >&2
+            exit 1
+          fi
+          mv "${files[0]}" "Like4LikesTool-${GITHUB_REF_NAME#v}-setup.exe"
+          ls -l
+
       - name: Checksums
         working-directory: dist
-        run: sha256sum Like4LikesTool.exe *installer*.exe > sha256sums.txt && cat sha256sums.txt
+        run: sha256sum Like4LikesTool.exe Like4LikesTool-*-setup.exe > sha256sums.txt && cat sha256sums.txt
 
       - name: Create release
         env:
@@ -113,4 +125,4 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            dist/Like4LikesTool.exe dist/*installer*.exe dist/sha256sums.txt
+            dist/Like4LikesTool.exe dist/Like4LikesTool-*-setup.exe dist/sha256sums.txt

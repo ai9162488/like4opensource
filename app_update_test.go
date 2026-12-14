@@ -1883,3 +1883,95 @@ func TestUpdateNowFailureRestartFiltersAndKeepsTries(t *testing.T) {
 		t.Fatalf("restarted %q", got)
 	}
 }
+
+// updStates lists the updateState payloads sent (nulls left out).
+func updStates(u *fakeUI) []UpdateState {
+	var out []UpdateState
+	for _, ev := range u.named(eventUpdateState) {
+		if s, ok := ev.(UpdateState); ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// The updateState payload names the accounts that start again after the
+// update: at startup the saved list (no account ran in this process), then
+// sent again without an account the farmer stops. The download sends its
+// bytes with the percent.
+func TestUpdateStateRestartAndBytes(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"), acc("1003"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001", "1003"}, FromVersion: "0.1.0", ToVersion: "0.1.1", SavedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	eng := &fakeRunner{holdIdle: true}
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	e.app.startup(context.Background())
+	waitUntil(t, "finishing", func() bool { return len(phases(e.ui)) > 0 })
+	if st := lastState(t, e.ui); st.Phase != phaseFinishing || strings.Join(st.Restart, ",") != "1001,1003" {
+		t.Fatalf("finishing state %+v", st)
+	}
+	if st := e.app.State().UpdateState; st == nil || strings.Join(st.Restart, ",") != "1001,1003" {
+		t.Fatalf("State().UpdateState %+v", st)
+	}
+	n := len(e.ui.named(eventUpdateState))
+	e.app.StopAccounts([]string{"1003"})
+	if got := len(e.ui.named(eventUpdateState)); got != n+1 {
+		t.Fatalf("Stop sent %d updateState events, want 1", got-n)
+	}
+	if st := lastState(t, e.ui); st.Phase != phaseFinishing || strings.Join(st.Restart, ",") != "1001" {
+		t.Fatalf("after Stop %+v", st)
+	}
+	e.app.StopAccounts([]string{"1003"}) // no change: nothing sent
+	if got := len(e.ui.named(eventUpdateState)); got != n+1 {
+		t.Fatalf("unchanged Stop sent an event (%d)", got-n)
+	}
+	e.eng.closeIdle()
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	var bytes []string
+	for _, s := range updStates(e.ui) {
+		if s.Restart == nil {
+			t.Fatalf("restart is null in %+v", s)
+		}
+		if s.Phase == phaseDownloading {
+			bytes = append(bytes, fmt.Sprintf("%d/%d=%d%%", s.DoneBytes, s.TotalBytes, s.Percent))
+		}
+		if s.Phase != phaseFinishing && strings.Join(s.Restart, ",") != "1001" {
+			t.Errorf("%s restart %v", s.Phase, s.Restart)
+		}
+	}
+	if got := strings.Join(bytes, " "); got != "0/0=0% 50/100=50% 100/100=100%" {
+		t.Errorf("download bytes %s", got)
+	}
+}
+
+// "Update now": while it downloads the accounts are not held (restart
+// empty, not null); once they stop it lists the running ones.
+func TestUpdateNowRestartList(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	eng := &fakeRunner{}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running, CurrentKind: "like"})
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	if _, err := e.app.CheckUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.app.InstallUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]string{}
+	for _, s := range updStates(e.ui) {
+		if s.Restart == nil {
+			t.Fatalf("restart is null in %+v", s)
+		}
+		seen[s.Phase] = strings.Join(s.Restart, ",")
+	}
+	if seen[phaseDownloading] != "" || seen[phaseFinishing] != "1001" || seen[phaseInstalling] != "1001" {
+		t.Fatalf("restart by phase %v", seen)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"like4likes-tool/internal/selfupdate"
@@ -50,6 +51,14 @@ type UpdateState struct {
 	Percent int `json:"percent"`
 	// RetryInSec: seconds to the next download try (phase retrying).
 	RetryInSec int `json:"retryInSec"`
+	// DoneBytes / TotalBytes of the download (phase downloading; TotalBytes
+	// 0 when the server gives no size).
+	DoneBytes  int64 `json:"doneBytes"`
+	TotalBytes int64 `json:"totalBytes"`
+	// Restart: the accounts that start again after the update, without the
+	// ones the farmer stopped meanwhile (never null). Empty while "Update
+	// now" downloads: the accounts are not held yet.
+	Restart []string `json:"restart"`
 }
 
 // updateFlow is the update under way. A mandatory one ends only when the
@@ -132,6 +141,7 @@ func (a *App) noteStopped(uids []string) {
 	if f.recorded {
 		a.saveRecordLocked()
 	}
+	a.resendUpdStateLocked()
 }
 
 // dropCarry forgets saved accounts of the last update the farmer stopped
@@ -209,9 +219,40 @@ func (a *App) keepRestart(uids []string) []string {
 func (a *App) setUpdState(s UpdateState, retryAt time.Time) {
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
+	s.Restart = a.heldLocked()
 	a.updState = &s
 	a.retryAt = retryAt
 	a.emit(eventUpdateState, s)
+}
+
+// heldLocked lists the accounts the update holds and starts again (flowMu
+// held). Never nil.
+func (a *App) heldLocked() []string {
+	f := a.flow
+	if f == nil || !f.locked {
+		return []string{}
+	}
+	return f.filter(f.restart)
+}
+
+// resendUpdStateLocked sends the update state again when the accounts to
+// start again changed (flowMu held). The retry countdown is brought up to
+// now, so the UI does not start it over.
+func (a *App) resendUpdStateLocked() {
+	if a.updState == nil {
+		return
+	}
+	r := a.heldLocked()
+	if slices.Equal(r, a.updState.Restart) {
+		return
+	}
+	c := *a.updState
+	c.Restart = r
+	a.updState = &c
+	if c.Phase == phaseRetrying {
+		c.RetryInSec = ceilSec(a.retryAt.Sub(a.d.Now()))
+	}
+	a.emit(eventUpdateState, c)
 }
 
 // currentUpdState is the update state with the retry countdown brought up
@@ -223,6 +264,7 @@ func (a *App) currentUpdState() *UpdateState {
 		return nil
 	}
 	s := *a.updState
+	s.Restart = append([]string{}, s.Restart...)
 	if s.Phase == phaseRetrying {
 		s.RetryInSec = ceilSec(a.retryAt.Sub(a.d.Now()))
 	}
@@ -270,6 +312,7 @@ func (a *App) refreshFinishing() {
 	}
 	c := *s
 	c.InFlight = n
+	c.Restart = a.heldLocked()
 	a.updState = &c
 	a.emit(eventUpdateState, c)
 }
@@ -554,20 +597,27 @@ func (a *App) RetryUpdateNow() error {
 func (a *App) download(rel *selfupdate.Release, mandatory bool) (string, error) {
 	ctx, cancel := context.WithTimeout(a.base, installTimeout)
 	defer cancel()
-	last := -1
-	send := func(p int) {
-		if p == last {
+	// Sent on each whole-percent change (each whole MB when the size is unknown).
+	last := int64(-1)
+	send := func(done, total int64) {
+		done = max(done, 0)
+		p, key := 0, done>>20
+		if total > 0 {
+			done = min(done, total)
+			p = int(done * 100 / total)
+			key = int64(p)
+		} else {
+			total = 0
+		}
+		if key == last {
 			return
 		}
-		last = p
-		a.setUpdState(UpdateState{Phase: phaseDownloading, Version: rel.Version, Mandatory: mandatory, Percent: p}, time.Time{})
+		last = key
+		a.setUpdState(UpdateState{Phase: phaseDownloading, Version: rel.Version, Mandatory: mandatory, Percent: p,
+			DoneBytes: done, TotalBytes: total}, time.Time{})
 	}
-	send(0)
-	return a.d.DownloadUpdate(ctx, rel, func(done, total int64) {
-		if total > 0 {
-			send(int(min(max(done, 0), total) * 100 / total))
-		}
-	})
+	send(0, 0)
+	return a.d.DownloadUpdate(ctx, rel, send)
 }
 
 // install saves the accounts to start again, starts the installer and
@@ -654,6 +704,11 @@ func (a *App) InstallUpdate() error {
 	a.flow.locked = true // before reading the running accounts: no Start slips in
 	a.flowMu.Unlock()
 	live := a.liveList()
+	a.flowMu.Lock()
+	// Shown as "starts again after the update" (the saved accounts not
+	// started yet join them below).
+	a.flow.restart = append(append([]string(nil), live...), a.carry...)
+	a.flowMu.Unlock()
 	a.setUpdState(UpdateState{Phase: phaseFinishing, Version: rel.Version, InFlight: a.inFlight()}, time.Time{})
 	a.drainUpdate()
 	carry, tries := a.takeCarry() // saved by the last update, not started yet

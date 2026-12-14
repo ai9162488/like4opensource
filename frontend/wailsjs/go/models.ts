@@ -228,6 +228,9 @@ export namespace main {
 	    inFlight: number;
 	    percent: number;
 	    retryInSec: number;
+	    doneBytes: number;
+	    totalBytes: number;
+	    restart: string[];
 	
 	    static createFrom(source: any = {}) {
 	        return new UpdateState(source);
@@ -241,6 +244,9 @@ export namespace main {
 	        this.inFlight = source["inFlight"];
 	        this.percent = source["percent"];
 	        this.retryInSec = source["retryInSec"];
+	        this.doneBytes = source["doneBytes"];
+	        this.totalBytes = source["totalBytes"];
+	        this.restart = source["restart"];
 	    }
 	}
 	export class UIState {

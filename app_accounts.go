@@ -434,7 +434,7 @@ func (a *App) AddImported(text, format string, custom []string, proxyMode, proxy
 	}
 	// While accounts are running, new ones join (pending ones start
 	// earning as soon as like4likes approves them).
-	if len(added) > 0 && a.isConnected() && a.running() {
+	if len(added) > 0 && a.isConnected() && a.running() && a.runLocked() == nil {
 		a.acctMu.Lock()
 		a.eng.Start(a.runnableLocked(added)...)
 		a.acctMu.Unlock()
@@ -506,8 +506,15 @@ func (a *App) register(uids []string) (l4l.AddResult, error) {
 // ---- account edits ----
 
 // restartLocked applies an edit: accounts with a live loop are restarted,
-// fixed ones are started. Caller holds acctMu.
-func (a *App) restartLocked(live map[string]bool, fixed []string, edited []string) {
+// fixed ones are started. Caller holds acctMu. held (runLocked, read by the
+// caller before acctMu: flowMu is never taken under acctMu): an update holds
+// the accounts, nothing is stopped or started; a live loop stays live, so it
+// stays in the list that starts again after the update, and the edit
+// applies then.
+func (a *App) restartLocked(live map[string]bool, fixed []string, edited []string, held bool) {
+	if held {
+		return
+	}
 	var stop, start []string
 	for _, uid := range edited {
 		if live[uid] {
@@ -573,6 +580,7 @@ func (a *App) SetProxy(uids []string, mode, list string) error {
 		}
 	}
 
+	held := a.runLocked() != nil
 	a.acctMu.Lock()
 	a.noteStatesLocked()
 	live := a.liveSet()
@@ -603,7 +611,7 @@ func (a *App) SetProxy(uids []string, mode, list string) error {
 		a.acctMu.Unlock()
 		return err
 	}
-	a.restartLocked(live, fixed, edited)
+	a.restartLocked(live, fixed, edited, held)
 	a.acctMu.Unlock()
 	if len(unverified) > 0 {
 		a.recheck(unverified, true)
@@ -664,6 +672,7 @@ func (a *App) UpdateSecret(uid, secret string) error {
 		return fmt.Errorf("This login belongs to another account (%s).", id.UID)
 	}
 
+	held := a.runLocked() != nil
 	a.acctMu.Lock()
 	a.noteStatesLocked()
 	live := a.liveSet()
@@ -703,7 +712,7 @@ func (a *App) UpdateSecret(uid, secret string) error {
 		a.acctMu.Unlock()
 		return err
 	}
-	a.restartLocked(live, fixed, []string{uid})
+	a.restartLocked(live, fixed, []string{uid}, held)
 	a.acctMu.Unlock()
 	if placeholder {
 		a.recheck([]string{uid}, true)
@@ -740,6 +749,7 @@ func (a *App) SetAccountKinds(uids []string, kinds []string) error {
 	for _, u := range uids {
 		want[u] = true
 	}
+	held := a.runLocked() != nil
 	a.acctMu.Lock()
 	defer a.acctMu.Unlock()
 	live := a.liveSet()
@@ -757,7 +767,7 @@ func (a *App) SetAccountKinds(uids []string, kinds []string) error {
 	if err := a.saveLocked(accs); err != nil {
 		return err
 	}
-	a.restartLocked(live, nil, edited)
+	a.restartLocked(live, nil, edited, held)
 	a.statusTh.kick()
 	return nil
 }
@@ -776,6 +786,7 @@ func (a *App) SetAccountDailyCap(uids []string, limit *int) error {
 	for _, u := range uids {
 		want[u] = true
 	}
+	held := a.runLocked() != nil
 	a.acctMu.Lock()
 	defer a.acctMu.Unlock()
 	live := a.liveSet()
@@ -801,7 +812,7 @@ func (a *App) SetAccountDailyCap(uids []string, limit *int) error {
 	if err := a.saveLocked(accs); err != nil {
 		return err
 	}
-	a.restartLocked(live, nil, edited)
+	a.restartLocked(live, nil, edited, held)
 	a.statusTh.kick()
 	return nil
 }
@@ -962,7 +973,7 @@ func (a *App) recheck(uids []string, start bool) {
 			a.store.Logger().Info("app: send accounts to like4likes", "err", err)
 		}
 	}
-	if start && len(startUIDs) > 0 && a.isConnected() {
+	if start && len(startUIDs) > 0 && a.isConnected() && a.runLocked() == nil {
 		a.eng.Start(startUIDs...)
 	}
 	a.statusTh.kick()

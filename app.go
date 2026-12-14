@@ -74,6 +74,9 @@ type runner interface {
 	// reported, then UpdateIdle closes. RunningAtUpdate lists the accounts
 	// whose loops were alive when it began.
 	EnterUpdateMode()
+	// ExitUpdateMode ends update mode without an update (the release was
+	// withdrawn): accounts fetch again once started.
+	ExitUpdateMode()
 	Updating() bool
 	UpdateIdle() <-chan struct{}
 	RunningAtUpdate() []string
@@ -129,7 +132,10 @@ type appDeps struct {
 	RunInstaller func(path, dir string) error
 	// InstallDir is the folder of the running app (where updates go).
 	InstallDir func() (string, error)
-	Now        func() time.Time
+	// UpdateDir is the folder installers are downloaded to; startup deletes
+	// the old ones there. "" (tests) = nothing deleted.
+	UpdateDir string
+	Now       func() time.Time
 	// After is the clock of the update waits (time.After by default).
 	After func(time.Duration) <-chan time.Time
 	// UI is used as is when set; otherwise the Wails runtime once started.
@@ -288,7 +294,7 @@ func NewApp() (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newApp(appDeps{Store: store}), nil
+	return newApp(appDeps{Store: store, UpdateDir: updateDir()}), nil
 }
 
 // newApp builds the app; nil deps get the real implementations.
@@ -389,18 +395,16 @@ func (a *App) startup(ctx context.Context) {
 	a.profMu.Lock()
 	connected := a.connected
 	a.profMu.Unlock()
+	a.cleanUpdateDir()
 	a.loadResume(connected)
-	// The saved manifest already requires a newer tool: start nothing. Online
-	// the first update check confirms it (afterCheck, falling back to the
-	// saved manifest when the check fails); offline update straight away.
+	// The saved manifest already requires a newer tool: start nothing. The
+	// first update check confirms it (afterCheck, falling back to the saved
+	// manifest when the check fails); without a token that check runs after
+	// Connect, so a release withdrawn since the last run never updates.
 	if a.mandatory() {
-		if connected {
-			a.flowMu.Lock()
-			a.checkHold = true
-			a.flowMu.Unlock()
-		} else {
-			a.startMandatory()
-		}
+		a.flowMu.Lock()
+		a.checkHold = true
+		a.flowMu.Unlock()
 	}
 	if connected {
 		a.startProfileRefresh(true)
@@ -413,6 +417,7 @@ func (a *App) startup(ctx context.Context) {
 func (a *App) shutdown(context.Context) {
 	a.flowMu.Lock()
 	a.closing = true
+	a.keepUpdateNowLocked() // an "Update now" finishing ends without installing
 	a.flowMu.Unlock()
 	a.drain()
 	a.statusTh.stop()

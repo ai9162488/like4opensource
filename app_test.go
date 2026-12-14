@@ -41,6 +41,7 @@ type fakeRunner struct {
 	idleDone bool
 	atUpdate []string
 	entered  int
+	exited   int
 	// waitCh, when set, keeps Wait blocked (a job in hand) until closed.
 	waitCh    chan struct{}
 	snapCalls int
@@ -71,6 +72,25 @@ func (r *fakeRunner) EnterUpdateMode() {
 		r.idleDone = true
 		close(r.idleLocked())
 	}
+}
+
+func (r *fakeRunner) ExitUpdateMode() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.updating {
+		return
+	}
+	r.exited++
+	r.updating = false
+	r.atUpdate = nil
+	r.idle = nil
+	r.idleDone = false
+}
+
+func (r *fakeRunner) exitedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.exited
 }
 
 // closeIdle ends the job in hand of a holdIdle runner.

@@ -596,7 +596,11 @@ func (a *App) Connect(token string) (l4l.Profile, error) {
 	a.gen++
 	a.profMu.Unlock()
 	a.startProfileRefresh(false)
-	a.startUpdateChecks()
+	if !a.startUpdateChecks() {
+		// Checks already run: start the saved accounts of the last update
+		// now (the first check does it otherwise), unless an update is due.
+		go a.afterCheck()
+	}
 	a.statusTh.kick()
 	return p, nil
 }
@@ -1437,10 +1441,10 @@ func (a *App) setRelease(rel *selfupdate.Release) {
 // startUpdateChecks checks for a newer release now and every 30 minutes until
 // exit. It runs once per app (later calls do nothing); failures are only
 // logged. After each check a mandatory release starts the automatic update
-// (afterCheck).
-func (a *App) startUpdateChecks() {
+// (afterCheck). False when the checks were already running.
+func (a *App) startUpdateChecks() bool {
 	if !a.updStarted.CompareAndSwap(false, true) {
-		return
+		return false
 	}
 	go func() {
 		t := time.NewTicker(a.updateEvery)
@@ -1459,6 +1463,7 @@ func (a *App) startUpdateChecks() {
 			}
 		}
 	}()
+	return true
 }
 
 // Minimise minimises the window.

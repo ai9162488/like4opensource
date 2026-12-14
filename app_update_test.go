@@ -1010,7 +1010,7 @@ func TestResumeRecordStaleOrNotApplied(t *testing.T) {
 	}{
 		{"same version", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.2", ToVersion: "0.1.3", SavedAt: time.Now()}, true, "1001"},
 		{"two days old", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now().Add(-48 * time.Hour)}, true, "1001"},
-		{"not connected", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}, false, ""},
+		{"not connected: waits for Connect", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			dir := seedDir(t, acc("1001"), acc("1002"))
@@ -1527,5 +1527,97 @@ func TestRefreshFinishingIdleSkipsSnapshot(t *testing.T) {
 	h.eng.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("snapshots %d", n)
+	}
+}
+
+// Started without a connection (no API token): the saved accounts are kept,
+// written back at exit, and start once right after the first Connect.
+func TestResumeWaitsForConnect(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	set, _ := pre.LoadSettings()
+	set.APIToken = ""
+	if err := pre.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	normal := &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+
+	// First start: closed before connecting; the accounts are saved again.
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+	e.manifest = normal
+	e.app.startup(context.Background())
+	e.app.shutdown(context.Background())
+	if len(eng.startedUIDs()) != 0 {
+		t.Fatal("started without a connection")
+	}
+	if rec, found, _ := e.store.LoadResume(); !found || strings.Join(rec.UIDs, ",") != "1001" || rec.InstallerRan {
+		t.Fatalf("record after close %+v found=%v", rec, found)
+	}
+
+	// Next start: still not connected, then Connect starts 1001 once.
+	eng2 := &fakeRunner{}
+	n := newUpdEnv(t, dir, "0.1.2", eng2, nil)
+	n.manifest = normal
+	n.app.startup(context.Background())
+	time.Sleep(30 * time.Millisecond)
+	if len(eng2.startedUIDs()) != 0 {
+		t.Fatal("started without a connection")
+	}
+	if _, err := n.app.Connect("l4l_test_token_0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "restart after Connect", func() bool { return len(eng2.startedUIDs()) > 0 })
+	if got := strings.Join(eng2.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+	// Reconnecting does not start them again.
+	n.app.Disconnect()
+	if _, err := n.app.Connect("l4l_test_token_0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := strings.Join(eng2.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("after reconnect %q", got)
+	}
+}
+
+// Connected later while a mandatory release is due: the saved accounts do
+// not start; the automatic update carries them.
+func TestResumeAfterConnectRespectsMandatory(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.0", ToVersion: "0.1.1", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	set, _ := pre.LoadSettings()
+	set.APIToken = ""
+	if err := pre.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = mandatoryManifest()
+	e.app.startup(context.Background())
+	if _, err := e.app.Connect("l4l_test_token_0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	if len(eng.startedUIDs()) != 0 {
+		t.Fatalf("started %v", eng.startedUIDs())
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" {
+		t.Fatalf("record %+v", rec)
 	}
 }

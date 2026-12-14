@@ -273,8 +273,8 @@ func (a *App) targetVersion() string {
 
 // loadResume reads the record of an update and deletes it at once, so a
 // crash while starting never starts the accounts twice (a normal exit
-// before they start saves them again: keepCarry). Without a connection the
-// accounts cannot run, so the record is dropped.
+// before they start saves them again: keepCarry). Without a connection they
+// wait in memory until the first Connect (resumeAccounts).
 func (a *App) loadResume(connected bool) {
 	log := a.store.Logger()
 	rec, found, err := a.store.LoadResume()
@@ -288,8 +288,7 @@ func (a *App) loadResume(connected bool) {
 		log.Warn("app: clear resume record", "err", err)
 	}
 	if !connected {
-		log.Info("app: not connected, accounts from the update not started", "accounts", len(rec.UIDs))
-		return
+		log.Info("app: not connected, accounts from the update start after connecting", "accounts", len(rec.UIDs))
 	}
 	tries := rec.Tries
 	if rec.InstallerRan && rec.FromVersion == a.d.Version {
@@ -340,15 +339,16 @@ func (a *App) takeCarry() ([]string, int) {
 }
 
 // resumeAccounts starts the accounts that ran before the update (once).
-// Accounts that need a fix first stay stopped, as with Run all.
+// Accounts that need a fix first stay stopped, as with Run all. When they
+// cannot start yet they are kept (and saved at exit): not connected, they
+// start after Connect; while an update holds the accounts, it takes them
+// along (InstallUpdate) or a later check starts them.
 func (a *App) resumeAccounts() {
 	uids, tries := a.takeCarry()
-	if len(uids) == 0 || !a.isConnected() {
+	if len(uids) == 0 {
 		return
 	}
-	if a.runLocked() != nil {
-		// An update holds the accounts: it takes them along (InstallUpdate)
-		// or a later check starts them.
+	if !a.isConnected() || a.runLocked() != nil {
 		a.putCarry(uids, tries)
 		return
 	}

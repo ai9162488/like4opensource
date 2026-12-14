@@ -134,6 +134,40 @@ func (a *App) noteStopped(uids []string) {
 	}
 }
 
+// dropCarry forgets saved accounts of the last update the farmer stopped
+// or removed (nil = all) before they started again, on disk too.
+func (a *App) dropCarry(uids []string) {
+	a.flowMu.Lock()
+	defer a.flowMu.Unlock()
+	if len(a.carry) == 0 {
+		return
+	}
+	drop := map[string]bool{}
+	for _, u := range uids {
+		drop[u] = true
+	}
+	keep := []string{}
+	for _, u := range a.carry {
+		if uids != nil && !drop[u] {
+			keep = append(keep, u)
+		}
+	}
+	if len(keep) == len(a.carry) {
+		return
+	}
+	a.carry = keep
+	if len(keep) > 0 {
+		a.saveCarryLocked()
+		return
+	}
+	a.carry = nil
+	if a.flow == nil || !a.flow.recorded {
+		if err := a.store.ClearResume(); err != nil {
+			a.store.Logger().Warn("app: clear resume record", "err", err)
+		}
+	}
+}
+
 // filter is uids once each, without the ones the farmer stopped.
 func (f *updateFlow) filter(uids []string) []string {
 	out := []string{}
@@ -300,9 +334,18 @@ func (a *App) loadResume(connected bool) {
 		log.Info("app: old resume record", "age", age.Round(time.Minute).String())
 	}
 	a.flowMu.Lock()
-	a.carry, a.carryTries, a.carryTo = rec.UIDs, tries, rec.ToVersion
+	defer a.flowMu.Unlock()
+	a.carryTries, a.carryTo = tries, rec.ToVersion
+	if len(rec.UIDs) == 0 {
+		// Nothing to start: the record has done its job. The failed-install
+		// count stays in memory for this run only.
+		if err := a.store.ClearResume(); err != nil {
+			log.Warn("app: clear resume record", "err", err)
+		}
+		return
+	}
+	a.carry = rec.UIDs
 	a.saveCarryLocked()
-	a.flowMu.Unlock()
 }
 
 // saveCarryLocked writes the accounts not started yet as the resume record
@@ -311,7 +354,7 @@ func (a *App) loadResume(connected bool) {
 // false: no install is pending, and carryTries already counts an install
 // that did not apply.
 func (a *App) saveCarryLocked() {
-	if len(a.carry) == 0 {
+	if len(a.carry) == 0 || (a.flow != nil && a.flow.recorded) {
 		return
 	}
 	rec := vault.Resume{UIDs: a.carry, FromVersion: a.d.Version, ToVersion: a.carryTo, SavedAt: a.d.Now(), Tries: a.carryTries}
@@ -356,23 +399,18 @@ func (a *App) takeCarry() ([]string, int) {
 // start after Connect; while an update holds the accounts, it takes them
 // along (InstallUpdate) or a later check starts them.
 func (a *App) resumeAccounts() {
-	uids, tries := a.takeCarry()
-	if len(uids) == 0 {
-		return
-	}
-	if !a.isConnected() {
-		a.putCarry(uids, tries)
-		return
-	}
-	// Under flowMu: no update can start between the check and the start (it
-	// would then miss these accounts), and the record is deleted right
-	// before they start (at most once per record, even after a crash).
+	connected := a.isConnected()
+	// One flowMu section: the checks, taking the accounts, deleting the
+	// record and starting them. No update can start in between (it would
+	// miss these accounts or have its record overwritten), and the record
+	// is deleted right before they start (at most once, even after a crash).
 	a.flowMu.Lock()
-	if a.checkHold || (a.flow != nil && a.flow.locked) {
+	if len(a.carry) == 0 || !connected || a.closing || a.checkHold || (a.flow != nil && a.flow.locked) {
 		a.flowMu.Unlock()
-		a.putCarry(uids, tries)
 		return
 	}
+	uids := a.carry
+	a.carry = nil
 	if err := a.store.ClearResume(); err != nil {
 		a.store.Logger().Warn("app: clear resume record", "err", err)
 	}
@@ -620,12 +658,21 @@ func (a *App) InstallUpdate() error {
 	a.drainUpdate()
 	carry, tries := a.takeCarry() // saved by the last update, not started yet
 	live = append(live, carry...)
+	a.flowMu.Lock()
+	a.flow.tries = tries // a failed install counted earlier stays counted
+	a.flowMu.Unlock()
 	if err := a.install(rel, path, dir, live); err != nil {
-		// No update after all: carry on where the user was.
-		if restart := a.keepRestart(live); len(restart) > 0 && a.isConnected() {
-			a.eng.Start(restart...)
+		// No update after all: carry on where the user was (without the
+		// accounts stopped meanwhile, and the ones needing a fix).
+		if a.isConnected() {
+			if restart := a.keepRestart(live); len(restart) > 0 {
+				a.acctMu.Lock()
+				a.noteStatesLocked()
+				a.eng.Start(a.runnableLocked(restart)...)
+				a.acctMu.Unlock()
+			}
 		} else {
-			a.putCarry(carry, tries) // cannot start now: keep them for later
+			a.putCarry(a.keepRestart(carry), tries) // cannot start now: keep them for later
 		}
 		return a.endUpdate(err)
 	}

@@ -272,6 +272,9 @@ type App struct {
 	// Run / Start / Add wait for the first update check to confirm it (the
 	// owner may have rolled the release back meanwhile).
 	checkHold bool
+	// closing: shutdown began; saved accounts are no longer started (they
+	// are written back for the next start instead).
+	closing bool
 	// retryNow is Try again during a retry wait.
 	retryNow chan struct{}
 	// drainWait bounds the wait for jobs in hand (a field so tests can
@@ -408,6 +411,9 @@ func (a *App) startup(ctx context.Context) {
 // shutdown stops every account (a job in hand is finished and reported,
 // waiting at most 45 s), saves the last states and closes the data store.
 func (a *App) shutdown(context.Context) {
+	a.flowMu.Lock()
+	a.closing = true
+	a.flowMu.Unlock()
 	a.drain()
 	a.statusTh.stop()
 	a.persistTh.stop()
@@ -1090,6 +1096,7 @@ func (a *App) RunAll() error {
 func (a *App) StopAll() {
 	a.eng.StopAll()
 	a.noteStopped(nil)
+	a.dropCarry(nil)
 }
 
 // StartAccounts starts the given accounts (also while Run all is off).
@@ -1138,6 +1145,7 @@ func (a *App) runnableLocked(uids []string) []string {
 func (a *App) StopAccounts(uids []string) {
 	a.eng.Stop(uids...)
 	a.noteStopped(uids)
+	a.dropCarry(uids)
 }
 
 // RemoveAccounts stops the accounts and deletes them from this computer.
@@ -1147,6 +1155,7 @@ func (a *App) RemoveAccounts(uids []string) {
 		drop[u] = true
 	}
 	a.noteStopped(uids)
+	a.dropCarry(uids)
 	a.acctMu.Lock()
 	defer a.acctMu.Unlock()
 	a.eng.Remove(uids...)

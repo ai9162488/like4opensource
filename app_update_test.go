@@ -1752,3 +1752,134 @@ func TestUpdateNowFailedWhileDisconnectedKeepsCarry(t *testing.T) {
 		t.Fatalf("record %+v found=%v", rec, found)
 	}
 }
+
+// openWith saves a resume record (and optionally drops the token) before
+// the app opens the data folder.
+func openWith(t *testing.T, dir string, rec vault.Resume, connected bool) {
+	t.Helper()
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pre.Close()
+	if err := pre.SaveResume(rec); err != nil {
+		t.Fatal(err)
+	}
+	if !connected {
+		set, _ := pre.LoadSettings()
+		set.APIToken = ""
+		if err := pre.SaveSettings(set); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A record with no accounts (Update now with nothing running) whose install
+// did not apply is deleted at load: the failed install is counted for this
+// run only, not on every later launch.
+func TestEmptyResumeRecordClearedAtLoad(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	openWith(t, dir, vault.Resume{UIDs: []string{}, FromVersion: "0.1.2", ToVersion: "0.1.3", SavedAt: time.Now(), InstallerRan: true}, true)
+	e := newUpdEnv(t, dir, "0.1.2", &fakeRunner{}, nil)
+	e.app.loadResume(true)
+	if _, found, _ := e.store.LoadResume(); found {
+		t.Fatal("empty record kept")
+	}
+	e.app.flowMu.Lock()
+	tries, carry := e.app.carryTries, len(e.app.carry)
+	e.app.flowMu.Unlock()
+	if tries != 1 || carry != 0 {
+		t.Fatalf("tries %d carry %d", tries, carry)
+	}
+	again := newUpdEnv(t, dir, "0.1.2", &fakeRunner{}, nil)
+	again.app.loadResume(true)
+	again.app.flowMu.Lock()
+	tries = again.app.carryTries
+	again.app.flowMu.Unlock()
+	if tries != 0 {
+		t.Fatalf("next launch tries %d", tries)
+	}
+}
+
+// Stop / Stop all while the saved accounts wait (offline) forgets them,
+// on disk too.
+func TestStopForgetsSavedAccounts(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	openWith(t, dir, vault.Resume{UIDs: []string{"1001", "1002"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}, false)
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+	e.app.startup(context.Background())
+	e.app.StopAccounts([]string{"1001"})
+	if rec, found, _ := e.store.LoadResume(); !found || strings.Join(rec.UIDs, ",") != "1002" {
+		t.Fatalf("after Stop: %+v found=%v", rec, found)
+	}
+	e.app.StopAll()
+	if _, found, _ := e.store.LoadResume(); found {
+		t.Fatal("record kept after Stop all")
+	}
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	if _, err := e.app.Connect("l4l_test_token_0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("stopped accounts started: %v", got)
+	}
+}
+
+// Closing the tool: saved accounts no longer start (a late first check),
+// they are written back for the next start.
+func TestClosingDoesNotStartSavedAccounts(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	openWith(t, dir, vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}, true)
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+	e.app.loadResume(true)
+	e.app.shutdown(context.Background())
+	e.app.resumeAccounts() // the first check answering during the exit
+	if len(eng.startedUIDs()) != 0 {
+		t.Fatal("started while closing")
+	}
+	if rec, found, _ := e.store.LoadResume(); !found || strings.Join(rec.UIDs, ",") != "1001" {
+		t.Fatalf("record %+v found=%v", rec, found)
+	}
+}
+
+// Update now fails (connected): accounts are started again without the ones
+// stopped during the update and without the ones needing a fix; a failed
+// install counted earlier is kept in the record.
+func TestUpdateNowFailureRestartFiltersAndKeepsTries(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"), vault.Account{UID: "1003", Login: fb.LoginToken, Secret: tok(3), Enabled: true, State: engine.TokenExpired})
+	eng := &fakeRunner{waitCh: make(chan struct{})}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running})
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.installErr = errors.New("blocked")
+	e.app.flowMu.Lock()
+	e.app.carry, e.app.carryTries, e.app.carryTo = []string{"1002", "1003"}, 2, "0.1.2"
+	e.app.flowMu.Unlock()
+	if _, err := e.app.checkUpdate(e.app.base); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- e.app.InstallUpdate() }()
+	waitUntil(t, "finishing", func() bool {
+		for _, p := range phases(e.ui) {
+			if p == phaseFinishing {
+				return true
+			}
+		}
+		return false
+	})
+	e.app.StopAccounts([]string{"1002"})
+	close(eng.waitCh)
+	if err := <-done; err == nil {
+		t.Fatal("installer error lost")
+	}
+	if rec := e.savedAtInstall(); rec == nil || rec.Tries != 2 || strings.Join(rec.UIDs, ",") != "1001,1003" {
+		t.Fatalf("record at install %+v", rec)
+	}
+	if got := strings.Join(eng.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+}

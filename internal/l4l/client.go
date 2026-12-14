@@ -16,10 +16,10 @@ import (
 // DefaultBaseURL is the production like4likes site.
 const DefaultBaseURL = "https://web.like4likes.com"
 
-// ToolAPI names this generation of the tool. It is sent as X-Tool-Version
-// on every like4likes call; the server hands out tasks only to generations
-// it still accepts. Change it only for a release that must stop older
-// builds, together with the ToolApi key in build/windows/installer/project.nsi.
+// ToolAPI is the tool generation sent as X-Tool-Version on every
+// like4likes call until the release manifest says otherwise. The server
+// hands out tasks only to the newest generation; it starts a new one each
+// time a release is published as mandatory.
 const ToolAPI = "like4likes_1"
 
 const (

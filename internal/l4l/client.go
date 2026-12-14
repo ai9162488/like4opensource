@@ -31,6 +31,9 @@ const (
 type Client struct {
 	BaseURL, Token string
 	HTTP           *http.Client
+	// Generation gives the tool generation to send as X-Tool-Version at each
+	// call; nil or "" sends ToolAPI.
+	Generation func() string
 }
 
 // New builds a client; an empty baseURL selects DefaultBaseURL.
@@ -92,7 +95,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		return busy(0, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
-	req.Header.Set("X-Tool-Version", ToolAPI)
+	req.Header.Set("X-Tool-Version", c.generation())
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -137,6 +140,15 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		}
 	}
 	return ae
+}
+
+func (c *Client) generation() string {
+	if c.Generation != nil {
+		if g := strings.TrimSpace(c.Generation()); g != "" {
+			return g
+		}
+	}
+	return ToolAPI
 }
 
 // Me returns the account behind the token.

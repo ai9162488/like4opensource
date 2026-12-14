@@ -299,3 +299,99 @@ func (w *swapOnCall) AddAccounts(ctx context.Context, u []string) (l4l.AddResult
 	w.s.set(w.next)
 	return w.deniedAPI.AddAccounts(ctx, u)
 }
+
+const manifestJSON = `{"version":"0.1.2","url":"https://example.test/s.exe","sha256":"ab","min_version":"0.1.2","generations":[{"name":"like4likes_2","from":"0.1.2"}]}`
+
+func manifestRel() *selfupdate.Release {
+	return &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab", MinVersion: "0.1.2",
+		Generations: []selfupdate.Generation{{Name: "like4likes_2", From: "0.1.2"}}}
+}
+
+// The manifest of every update check is kept in the vault, so the tool
+// still sends its generation after a restart without network.
+func TestManifestPersistsAndDrivesGeneration(t *testing.T) {
+	dir := t.TempDir()
+	store, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offline atomic.Bool
+	newTestApp := func(st *vault.Store, cur string) *App {
+		return newApp(appDeps{
+			Store:   st,
+			Version: cur,
+			UI:      &fakeUI{},
+			FetchManifest: func(context.Context) (*selfupdate.Release, error) {
+				if offline.Load() {
+					return nil, errors.New("offline")
+				}
+				return manifestRel(), nil
+			},
+			NewRunner: func(engine.Deps) runner { return &fakeRunner{} },
+		})
+	}
+	a := newTestApp(store, "0.1.2")
+	if g := a.generation(); g != l4l.ToolAPI {
+		t.Fatalf("before any manifest: %q", g)
+	}
+	rel, err := a.CheckUpdate()
+	if err != nil || rel != nil { // 0.1.2 is not newer than 0.1.2
+		t.Fatalf("CheckUpdate: %v %v", rel, err)
+	}
+	if g := a.generation(); g != "like4likes_2" {
+		t.Fatalf("after manifest: %q", g)
+	}
+	// The client the app builds sends that generation.
+	cl := a.d.NewAPI("tok").(*l4l.Client)
+	if g := cl.Generation(); g != "like4likes_2" {
+		t.Fatalf("client generation %q", g)
+	}
+	a.stopBase()
+	store.Close()
+
+	// Restart, no network: the saved manifest still decides.
+	offline.Store(true)
+	store2, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store2.Close()
+	b := newTestApp(store2, "0.1.2")
+	defer b.stopBase()
+	if g := b.generation(); g != "like4likes_2" {
+		t.Fatalf("after restart offline: %q", g)
+	}
+	if _, err := b.CheckUpdate(); err == nil {
+		t.Fatal("offline check should fail")
+	}
+	if g := b.generation(); g != "like4likes_2" { // a failed fetch keeps the saved manifest
+		t.Fatalf("after failed fetch: %q", g)
+	}
+	// An older tool of the same install sees its own generation.
+	c := newTestApp(store2, "0.1.1")
+	defer c.stopBase()
+	if g := c.generation(); g != l4l.ToolAPI {
+		t.Fatalf("older version: %q", g)
+	}
+	if !c.mandatory() {
+		t.Fatal("0.1.1 should be below min_version 0.1.2")
+	}
+	if b.mandatory() {
+		t.Fatal("0.1.2 is not below min_version 0.1.2")
+	}
+}
+
+// A newer release is still reported as the update when the manifest has one.
+func TestManifestNewerStillOffered(t *testing.T) {
+	h := newHarness(t)
+	h.app.d.CheckUpdate = nil
+	h.app.d.Version = "0.1.1"
+	h.app.d.FetchManifest = func(context.Context) (*selfupdate.Release, error) { return manifestRel(), nil }
+	rel, err := h.app.CheckUpdate()
+	if err != nil || rel == nil || rel.Version != "0.1.2" {
+		t.Fatalf("CheckUpdate: %+v %v", rel, err)
+	}
+	if st := h.app.State(); st.Update == nil || st.Update.Version != "0.1.2" {
+		t.Fatalf("State().Update = %+v", st.Update)
+	}
+}

@@ -105,6 +105,25 @@ func (s *Store) SaveSettings(set Settings) error {
 	return s.writeJSON("settings.json", set)
 }
 
+// LoadManifest returns the last release manifest saved (raw JSON), or nil
+// when none or corrupt.
+func (s *Store) LoadManifest() (json.RawMessage, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var m json.RawMessage
+	if _, err := s.readJSON("manifest.json", &m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// SaveManifest writes the release manifest atomically.
+func (s *Store) SaveManifest(m json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeJSON("manifest.json", m)
+}
+
 // LoadAccounts returns the saved accounts (empty when none or corrupt).
 func (s *Store) LoadAccounts() ([]Account, error) {
 	s.mu.Lock()

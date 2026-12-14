@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -104,12 +105,18 @@ type whoAmIFunc func(ctx context.Context, kind fb.LoginKind, secret, cookie, ua 
 
 // appDeps are the app's collaborators; nil fields get the real ones.
 type appDeps struct {
-	Store          *vault.Store
-	NewAPI         func(token string) likeAPI
-	NewRunner      func(engine.Deps) runner
-	WhoAmI         whoAmIFunc
-	Probe          func(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, error)
-	CheckUpdate    func(ctx context.Context) (*selfupdate.Release, error)
+	Store     *vault.Store
+	NewAPI    func(token string) likeAPI
+	NewRunner func(engine.Deps) runner
+	WhoAmI    whoAmIFunc
+	Probe     func(ctx context.Context, p netx.ProxySpec) (netx.ProbeResult, error)
+	// CheckUpdate, when set, replaces the whole update check (it returns the
+	// newer release or nil); tests use it. Otherwise FetchManifest is read,
+	// kept in the vault, and the newer release (if any) is taken from it.
+	CheckUpdate   func(ctx context.Context) (*selfupdate.Release, error)
+	FetchManifest func(ctx context.Context) (*selfupdate.Release, error)
+	// Version is the running tool version ("" = the build version).
+	Version        string
 	DownloadUpdate func(ctx context.Context, rel *selfupdate.Release) (string, error)
 	// RunInstaller starts the downloaded installer silently into dir.
 	RunInstaller func(path, dir string) error
@@ -228,6 +235,9 @@ type App struct {
 
 	updMu   sync.Mutex
 	release *selfupdate.Release
+	// manifest is the last release manifest seen (also kept in the vault);
+	// it decides the generation sent to like4likes.
+	manifest *selfupdate.Release
 	// updateEvery is the period of the background update check (a field so
 	// tests can shorten it); updStarted keeps that check to one loop.
 	updateEvery time.Duration
@@ -248,8 +258,13 @@ func newApp(d appDeps) *App {
 	if d.Now == nil {
 		d.Now = time.Now
 	}
+	var a *App
 	if d.NewAPI == nil {
-		d.NewAPI = func(token string) likeAPI { return l4l.New(l4l.DefaultBaseURL, token) }
+		d.NewAPI = func(token string) likeAPI {
+			c := l4l.New(l4l.DefaultBaseURL, token)
+			c.Generation = a.generation
+			return c
+		}
 	}
 	if d.NewRunner == nil {
 		d.NewRunner = func(ed engine.Deps) runner { return engine.NewRunner(ed) }
@@ -260,10 +275,13 @@ func newApp(d appDeps) *App {
 	if d.Probe == nil {
 		d.Probe = netx.Probe
 	}
-	if d.CheckUpdate == nil {
-		d.CheckUpdate = func(ctx context.Context) (*selfupdate.Release, error) {
-			return selfupdate.Check(ctx, selfupdate.ManifestURL, version)
+	if d.FetchManifest == nil {
+		d.FetchManifest = func(ctx context.Context) (*selfupdate.Release, error) {
+			return selfupdate.Fetch(ctx, selfupdate.ManifestURL)
 		}
+	}
+	if d.Version == "" {
+		d.Version = version
 	}
 	if d.DownloadUpdate == nil {
 		d.DownloadUpdate = downloadUpdate
@@ -274,7 +292,7 @@ func newApp(d appDeps) *App {
 	if d.InstallDir == nil {
 		d.InstallDir = exeDir
 	}
-	a := &App{
+	a = &App{
 		d:     d,
 		store: d.Store,
 		api:   &apiSwitch{},
@@ -287,6 +305,7 @@ func newApp(d appDeps) *App {
 		updateEvery:  updateEvery,
 	}
 	a.base, a.stopBase = context.WithCancel(context.Background())
+	a.loadManifest()
 	a.lookups = newLookupCache(d.Now)
 	a.lookSem = make(chan struct{}, lookupParallel)
 	a.uiImpl = d.UI
@@ -1203,12 +1222,77 @@ func isTimeout(err error) bool {
 func (a *App) CheckUpdate() (*selfupdate.Release, error) {
 	ctx, cancel := context.WithTimeout(a.base, checkUpdateTime)
 	defer cancel()
-	rel, err := a.d.CheckUpdate(ctx)
-	if err != nil {
-		return nil, err
+	var rel *selfupdate.Release
+	if a.d.CheckUpdate != nil {
+		var err error
+		if rel, err = a.d.CheckUpdate(ctx); err != nil {
+			return nil, err
+		}
+	} else {
+		m, err := a.d.FetchManifest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		a.setManifest(m)
+		rel = selfupdate.Newer(m, a.d.Version)
 	}
 	a.setRelease(rel)
 	return rel, nil
+}
+
+// loadManifest reads the manifest saved by an earlier run.
+func (a *App) loadManifest() {
+	raw, err := a.store.LoadManifest()
+	if err != nil {
+		a.store.Logger().Warn("app: load manifest", "err", err)
+		return
+	}
+	if len(raw) == 0 {
+		return
+	}
+	var m selfupdate.Release
+	if err := json.Unmarshal(raw, &m); err != nil {
+		a.store.Logger().Warn("app: saved manifest unreadable", "err", err)
+		return
+	}
+	a.manifest = &m
+}
+
+// setManifest keeps a fetched manifest and saves it when it changed.
+func (a *App) setManifest(m *selfupdate.Release) {
+	if m == nil {
+		return
+	}
+	a.updMu.Lock()
+	same := reflect.DeepEqual(a.manifest, m)
+	a.manifest = m
+	a.updMu.Unlock()
+	if same {
+		return
+	}
+	raw, err := json.Marshal(m)
+	if err == nil {
+		err = a.store.SaveManifest(raw)
+	}
+	if err != nil {
+		a.store.Logger().Warn("app: save manifest", "err", err)
+	}
+}
+
+// generation is the tool generation to send as X-Tool-Version: from the
+// last manifest seen (this run or a saved one), "like4likes_1" without one.
+func (a *App) generation() string {
+	a.updMu.Lock()
+	defer a.updMu.Unlock()
+	return selfupdate.GenerationFor(a.manifest, a.d.Version)
+}
+
+// mandatory reports whether the last manifest requires a newer tool than
+// this one.
+func (a *App) mandatory() bool {
+	a.updMu.Lock()
+	defer a.updMu.Unlock()
+	return selfupdate.Mandatory(a.manifest, a.d.Version)
 }
 
 // setRelease keeps the result of an update check and tells the frontend
@@ -1218,7 +1302,7 @@ func (a *App) setRelease(rel *selfupdate.Release) {
 	prev := a.release
 	a.release = rel
 	a.updMu.Unlock()
-	same := (prev == nil) == (rel == nil) && (rel == nil || *prev == *rel)
+	same := (prev == nil) == (rel == nil) && (rel == nil || reflect.DeepEqual(prev, rel))
 	if !same {
 		a.emit(eventUpdate, rel)
 	}

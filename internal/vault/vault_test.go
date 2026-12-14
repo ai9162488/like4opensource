@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -220,5 +222,24 @@ func TestHoldsRoundTrip(t *testing.T) {
 	}
 	if got, err := s.LoadHolds(); err != nil || len(got.Blocks)+len(got.Pauses) != 0 {
 		t.Fatalf("corrupt holds = %+v, %v", got, err)
+	}
+}
+
+func TestManifestRoundTrip(t *testing.T) {
+	s := open(t)
+	if m, err := s.LoadManifest(); err != nil || m != nil {
+		t.Fatalf("empty store: %v %v", m, err)
+	}
+	in := []byte(`{"version":"0.1.2","generations":[{"name":"like4likes_2","from":"0.1.2"}]}`)
+	if err := s.SaveManifest(in); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadManifest()
+	var c bytes.Buffer
+	if err == nil {
+		err = json.Compact(&c, got)
+	}
+	if err != nil || c.String() != string(in) {
+		t.Fatalf("got %q %v", got, err)
 	}
 }

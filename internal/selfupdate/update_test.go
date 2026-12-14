@@ -255,3 +255,77 @@ func TestDownloadRejectsBadVersion(t *testing.T) {
 		t.Fatal("no request expected")
 	}
 }
+
+func TestGenerationFor(t *testing.T) {
+	gens := func(pairs ...string) *Release {
+		r := &Release{}
+		for i := 0; i+1 < len(pairs); i += 2 {
+			r.Generations = append(r.Generations, Generation{Name: pairs[i], From: pairs[i+1]})
+		}
+		return r
+	}
+	for _, tc := range []struct {
+		name string
+		rel  *Release
+		cur  string
+		want string
+	}{
+		{"nil manifest", nil, "0.1.1", "like4likes_1"},
+		{"no marks", gens(), "0.1.1", "like4likes_1"},
+		{"below the first mark", gens("like4likes_2", "0.1.2"), "0.1.1", "like4likes_1"},
+		{"at the mark", gens("like4likes_2", "0.1.2"), "0.1.2", "like4likes_2"},
+		{"above the mark", gens("like4likes_2", "0.1.2"), "0.2.0", "like4likes_2"},
+		{"numeric compare", gens("like4likes_2", "0.1.9"), "0.1.10", "like4likes_2"},
+		{"numeric compare below", gens("like4likes_2", "0.1.10"), "0.1.9", "like4likes_1"},
+		{"highest mark wins, any order", gens("like4likes_3", "0.2.0", "like4likes_2", "0.1.2"), "0.2.5", "like4likes_3"},
+		{"middle mark", gens("like4likes_3", "0.2.0", "like4likes_2", "0.1.2"), "0.1.5", "like4likes_2"},
+		{"malformed marks skipped", gens("like4likes_2", "x.y", "", "0.1.0", "like4likes_3", "0.1.2"), "0.1.5", "like4likes_3"},
+		{"empty name skipped", gens("", "0.1.0"), "0.1.5", "like4likes_1"},
+		{"v prefix", gens("like4likes_2", "v0.1.2"), "v0.1.2", "like4likes_2"},
+		{"unparsable own version", gens("like4likes_2", "0.1.2"), "dev", "like4likes_1"},
+	} {
+		if got := GenerationFor(tc.rel, tc.cur); got != tc.want {
+			t.Errorf("%s: got %q want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMandatory(t *testing.T) {
+	for _, tc := range []struct {
+		min, cur string
+		want     bool
+	}{
+		{"", "0.1.1", false},
+		{"0.1.2", "0.1.1", true},
+		{"0.1.2", "0.1.2", false},
+		{"0.1.2", "0.1.3", false},
+		{"0.1.10", "0.1.9", true},
+		{"0.1.9", "0.1.10", false},
+		{"garbage", "0.1.1", false},
+		{"0.1.2", "dev", false},
+	} {
+		if got := Mandatory(&Release{MinVersion: tc.min}, tc.cur); got != tc.want {
+			t.Errorf("min %q cur %q: got %v want %v", tc.min, tc.cur, got, tc.want)
+		}
+	}
+	if Mandatory(nil, "0.1.1") {
+		t.Error("nil manifest must not be mandatory")
+	}
+}
+
+func TestFetchReturnsManifestEvenWhenNotNewer(t *testing.T) {
+	srv := manifestServer(t, `{"version":"0.1.1","min_version":"0.1.1","generations":[{"name":"like4likes_2","from":"0.1.1"}]}`)
+	rel, err := Fetch(context.Background(), srv.URL)
+	if err != nil || rel == nil {
+		t.Fatalf("Fetch: %v %v", rel, err)
+	}
+	if rel.MinVersion != "0.1.1" || len(rel.Generations) != 1 || rel.Generations[0] != (Generation{"like4likes_2", "0.1.1"}) {
+		t.Fatalf("manifest %+v", rel)
+	}
+	if got, _ := Check(context.Background(), srv.URL, "0.1.1"); got != nil {
+		t.Fatal("Check must still return nil when not newer")
+	}
+	if _, err := Fetch(context.Background(), "http://example.com/x.json"); err == nil {
+		t.Fatal("Fetch must refuse plain http")
+	}
+}

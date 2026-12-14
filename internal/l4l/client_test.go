@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -390,5 +391,28 @@ func TestObjectIDFromTarget(t *testing.T) {
 		if got := objectIDFromTarget(in); got != want {
 			t.Errorf("objectIDFromTarget(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestToolVersionFollowsGeneration(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("X-Tool-Version"))
+		io.WriteString(w, `{"ok":true,"account":{}}`)
+	}))
+	defer srv.Close()
+	c := New(srv.URL, "tok")
+	gen := "like4likes_2"
+	c.Generation = func() string { return gen }
+	c.Me(context.Background())
+	gen = "like4likes_3" // read at each call
+	c.Me(context.Background())
+	gen = "" // empty falls back to ToolAPI
+	c.Me(context.Background())
+	c.Generation = nil
+	c.Me(context.Background())
+	want := []string{"like4likes_2", "like4likes_3", ToolAPI, ToolAPI}
+	if strings.Join(seen, ",") != strings.Join(want, ",") {
+		t.Fatalf("X-Tool-Version sent %v, want %v", seen, want)
 	}
 }

@@ -28,7 +28,23 @@ type Release struct {
 	URL     string `json:"url"`
 	SHA256  string `json:"sha256"`
 	Notes   string `json:"notes"`
+	// MinVersion is the oldest tool version still allowed to fetch tasks
+	// ("" when none is required).
+	MinVersion string `json:"min_version"`
+	// Generations are the marks the site adds when a release is published
+	// as mandatory: a tool runs generation Name from version From on.
+	Generations []Generation `json:"generations"`
 }
+
+// Generation names the tool generation that starts at version From.
+type Generation struct {
+	Name string `json:"name"`
+	From string `json:"from"`
+}
+
+// defaultGeneration is what a tool sends when no mark applies to it; it
+// must equal l4l.ToolAPI (a test keeps the two in step).
+const defaultGeneration = "like4likes_1"
 
 var (
 	// allowInsecure lets tests use plain-http httptest servers.
@@ -99,27 +115,65 @@ func requireHTTPS(u *url.URL) error {
 	return nil
 }
 
-func isNewer(remote, current string) bool {
-	r, ok := parseVersion(remote)
-	if !ok {
-		return false
+// compareVersions orders two versions numerically (-1, 0, 1); ok is false
+// when either one is malformed.
+func compareVersions(a, b string) (cmp int, ok bool) {
+	x, ok1 := parseVersion(a)
+	y, ok2 := parseVersion(b)
+	if !ok1 || !ok2 {
+		return 0, false
 	}
-	c, ok := parseVersion(current)
-	if !ok {
-		return false
-	}
-	for i := range r {
-		if r[i] != c[i] {
-			return r[i] > c[i]
+	for i := range x {
+		if x[i] != y[i] {
+			if x[i] > y[i] {
+				return 1, true
+			}
+			return -1, true
 		}
 	}
-	return false
+	return 0, true
 }
 
-// Check fetches the manifest at manifestURL and returns the release when it is newer
-// than current. It returns nil, nil when there is nothing newer (including a
-// malformed version on either side).
-func Check(ctx context.Context, manifestURL, current string) (*Release, error) {
+func isNewer(remote, current string) bool {
+	c, ok := compareVersions(remote, current)
+	return ok && c > 0
+}
+
+// GenerationFor is the tool generation for a tool running version current:
+// the name of the mark with the highest From that is not above current.
+// Malformed marks are skipped; with no mark that applies, or no manifest,
+// it is "like4likes_1".
+func GenerationFor(rel *Release, current string) string {
+	best, name := "", defaultGeneration
+	if rel == nil {
+		return name
+	}
+	for _, g := range rel.Generations {
+		if strings.TrimSpace(g.Name) == "" {
+			continue
+		}
+		if c, ok := compareVersions(g.From, current); !ok || c > 0 {
+			continue
+		}
+		if best != "" {
+			if c, _ := compareVersions(g.From, best); c <= 0 {
+				continue
+			}
+		}
+		best, name = g.From, strings.TrimSpace(g.Name)
+	}
+	return name
+}
+
+// Mandatory reports whether the manifest requires a newer tool than
+// current (min_version above it). A missing or malformed value is false.
+func Mandatory(rel *Release, current string) bool {
+	return rel != nil && isNewer(rel.MinVersion, current)
+}
+
+// Fetch downloads the release manifest at manifestURL (https only), whatever
+// version it names.
+func Fetch(ctx context.Context, manifestURL string) (*Release, error) {
 	mu, err := url.Parse(manifestURL)
 	if err != nil {
 		return nil, err
@@ -143,10 +197,27 @@ func Check(ctx context.Context, manifestURL, current string) (*Release, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("selfupdate: manifest: %w", err)
 	}
-	if !isNewer(rel.Version, current) {
-		return nil, nil
-	}
 	return &rel, nil
+}
+
+// Newer returns rel when its version is newer than current, else nil
+// (including a malformed version on either side).
+func Newer(rel *Release, current string) *Release {
+	if rel == nil || !isNewer(rel.Version, current) {
+		return nil
+	}
+	return rel
+}
+
+// Check fetches the manifest at manifestURL and returns the release when it is newer
+// than current. It returns nil, nil when there is nothing newer (including a
+// malformed version on either side).
+func Check(ctx context.Context, manifestURL, current string) (*Release, error) {
+	rel, err := Fetch(ctx, manifestURL)
+	if err != nil {
+		return nil, err
+	}
+	return Newer(rel, current), nil
 }
 
 var deviceNames = map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": true}

@@ -1,12 +1,22 @@
 <script lang="ts">
   // The Format list of the Add accounts dialog (mockup §4): one radio row per
   // layout with an example, Custom order with a role per column, and the
-  // proxy / separator note under the list.
-  import { ROLES } from '../lib/intake';
+  // proxy / separator note under the list. The dialog owns the custom
+  // columns: this list only reports a picked role and the + / − clicks.
+  import { createEventDispatcher } from 'svelte';
+  import { MAX_COLUMNS, ROLES } from '../lib/intake';
   import type { Format, Role } from '../lib/intake';
 
   export let format: Format = 'auto';
   export let custom: Role[] = [];
+  /** A column can be added (fewer than MAX_COLUMNS shown). */
+  export let canAdd = true;
+  /** The last column can be removed (it is past the pasted columns and the minimum of 2). */
+  export let canRemove = false;
+  /** Columns in the widest pasted line, when that is more than MAX_COLUMNS. */
+  export let tooWide = 0;
+
+  const dispatch = createEventDispatcher<{ role: { i: number; role: Role }; add: void; remove: void }>();
 
   interface Row {
     id: Format;
@@ -46,7 +56,7 @@
   }
 
   function setRole(i: number, r: string): void {
-    custom = custom.map((x, j) => (j === i ? (r as Role) : x));
+    dispatch('role', { i, role: r as Role });
   }
 </script>
 
@@ -72,6 +82,11 @@
               {#each ROLES as o}<option value={o}>{o}</option>{/each}
             </select>
           {/each}
+          <span class="cols">
+            <button class="colb" aria-label="Add a column" title={canAdd ? 'Add a column' : `At most ${MAX_COLUMNS} columns`} disabled={!canAdd} on:click|stopPropagation={() => dispatch('add')}>+ column</button>
+            <button class="colb" aria-label="Remove the last column" title="Remove the last column" disabled={!canRemove} on:click|stopPropagation={() => dispatch('remove')}>−</button>
+          </span>
+          {#if tooWide > 0}<span class="wide">Lines have {tooWide} columns · the first {MAX_COLUMNS} are read</span>{/if}
         </span>
       {:else}
         <span class:mono={r.mono}>{r.example}</span>
@@ -116,6 +131,16 @@
     background-size: 4px 4px, 4px 4px; background-position: right 8px center, right 4px center;
   }
   .role:focus-visible { outline: 2px solid var(--pr); outline-offset: 0; }
+  /* + column / −: neutral, same height and border as a role select. */
+  .fo .cols { display: inline-flex; gap: 4px; flex: none; overflow: visible; }
+  .colb {
+    height: 20px; padding: 0 6px; min-width: 20px; border-radius: 5px; border: 1px dashed var(--ln2); background: transparent; color: var(--mu);
+    font-family: var(--f-mono); font-size: 11px; line-height: 18px; cursor: pointer;
+  }
+  .colb:hover:not(:disabled) { color: var(--tx); border-color: var(--mu); }
+  .colb:disabled { opacity: .4; cursor: default; }
+  .colb:focus-visible { outline: 2px solid var(--pr); outline-offset: 0; }
+  .fo .wide { flex-basis: 100%; font-size: 11px; color: var(--wa); white-space: normal; }
   .fnote { padding: 6px 10px; border-top: 1px solid var(--ln); font-size: 11.5px; color: var(--mu); line-height: 1.6; }
   .fnote b { font-family: var(--f-mono); font-weight: 500; color: var(--tx2); font-size: 11px; line-height: 1; }
 </style>

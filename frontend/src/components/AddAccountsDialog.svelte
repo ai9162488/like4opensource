@@ -9,7 +9,7 @@
   import ImportPreview from './ImportPreview.svelte';
   import { api, errText } from '../lib/api';
   import type { AddSummary, PreviewLine } from '../lib/api';
-  import { analyseLine, columnCount, guessRoles, normaliseNewlines, overlayHTML, textLines } from '../lib/intake';
+  import { MAX_COLUMNS, analyseLine, columnCount, customOrder, guessRoles, normaliseNewlines, overlayHTML, textLines } from '../lib/intake';
   import type { Format, LineInfo, Role } from '../lib/intake';
   import { lineKind, willAdd } from '../lib/preview';
   import { openPopover, saveSettings, settings } from '../lib/store';
@@ -44,14 +44,33 @@
   $: fallback = $settings?.proxyFallback === 'list' ? 'list' : 'direct';
   $: needList = proxyMode === 'list' || (proxyMode === 'line' && fallback === 'list');
 
-  // Custom order: one role per column, guessed from the first line when the
-  // format is picked; columns follow the widest pasted line (2–8).
+  // Custom order: one role per column. Shown columns = the widest pasted line
+  // or the user's own count (+ column / −), whichever is more, 2 to
+  // MAX_COLUMNS. A role the user picked stays theirs (also while the text
+  // changes or the column is out of view); every other column follows the
+  // guess from the first pasted line.
   $: allLines = textLines(text);
-  $: columns = Math.min(8, Math.max(2, columnCount(allLines)));
-  $: if (format === 'custom' && custom.length !== columns) custom = resize(custom, columns);
-  function resize(cur: Role[], n: number): Role[] {
-    if (cur.length === 0) return guessRoles(text, n);
-    return cur.length > n ? cur.slice(0, n) : [...cur, ...Array<Role>(n - cur.length).fill('skip')];
+  $: pasted = columnCount(allLines);
+  let userCols = 0;
+  let picked: (Role | null)[] = Array<Role | null>(MAX_COLUMNS).fill(null);
+  $: columns = Math.min(MAX_COLUMNS, Math.max(2, pasted, userCols));
+  $: if (format === 'custom') setCustom(customOrder(guessRoles(allLines, columns), picked, columns));
+  /** Assigns custom only when it changed, so no extra preview is asked for. */
+  function setCustom(next: Role[]): void {
+    if (next.length !== custom.length || next.some((r, i) => r !== custom[i])) custom = next;
+  }
+  $: canAddCol = columns < MAX_COLUMNS;
+  $: canRemoveCol = columns > Math.max(2, Math.min(MAX_COLUMNS, pasted));
+  function pickRole(i: number, role: Role): void {
+    picked = picked.map((r, j) => (j === i ? role : r));
+  }
+  function addColumn(): void {
+    if (canAddCol) userCols = columns + 1;
+  }
+  function removeColumn(): void {
+    if (!canRemoveCol) return;
+    userCols = columns - 1;
+    picked = picked.map((r, j) => (j === columns - 1 ? null : r));
   }
 
   // ---- highlight overlay ----
@@ -351,7 +370,16 @@
           <div class="lbl">Format</div>
           <button class="lnk" on:click={pickFile}>⇪ Import .txt / .csv</button>
         </div>
-        <FormatPicker bind:format bind:custom />
+        <FormatPicker
+          bind:format
+          {custom}
+          canAdd={canAddCol}
+          canRemove={canRemoveCol}
+          tooWide={pasted > MAX_COLUMNS ? pasted : 0}
+          on:role={(e) => pickRole(e.detail.i, e.detail.role)}
+          on:add={addColumn}
+          on:remove={removeColumn}
+        />
         <div class="lbl">Paste accounts · one per line</div>
         <div class="ta" class:drop={dragging > 0}>
           <div class="hl" aria-hidden="true"><div style:transform={`translate(${-scrollLeft}px, ${first * LINE_H - scrollTop}px)`}>{@html overlay}{'\n'}</div></div>

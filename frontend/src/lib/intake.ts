@@ -10,8 +10,14 @@ export type Format =
   | 'email|password|cookie|proxy'
   | 'custom';
 
-export type Role = 'token' | 'cookie' | 'proxy' | 'uid' | 'skip';
-export const ROLES: Role[] = ['token', 'cookie', 'proxy', 'uid', 'skip'];
+/**
+ * Go customRoles. password, 2fa and email only name a column: like skip, the
+ * parser reads past them and nothing in them is stored.
+ */
+export type Role = 'token' | 'cookie' | 'proxy' | 'uid' | 'password' | '2fa' | 'email' | 'skip';
+export const ROLES: Role[] = ['token', 'cookie', 'proxy', 'uid', 'password', '2fa', 'email', 'skip'];
+/** Go MaxCustomColumns: the most columns a custom order may name. */
+export const MAX_COLUMNS = 12;
 
 /** t = token, c = cookie, x = proxy (the mockup's class names). */
 export type SpanKind = 't' | 'c' | 'x';
@@ -225,6 +231,8 @@ export function analyseLine(raw: string, format: Format, custom: Role[]): LineIn
   if (format === 'auto') return auto(raw, p);
   const roles = format === 'custom' ? custom : EXPLICIT[format];
   if (!roles) return empty();
+  // Go refuses every line of a custom order with too many or unknown columns.
+  if (format === 'custom' && (roles.length > MAX_COLUMNS || roles.some((r) => !ROLES.includes(r)))) return empty();
   return explicit(raw, p, roles);
 }
 
@@ -369,25 +377,59 @@ export function columnCount(lines: string[], limit = 50): number {
   return n;
 }
 
-/** Best guess of each column's role from the first account line. */
-export function guessRoles(t: string, columns: number): Role[] {
-  const first = textLines(t).map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#')) ?? '';
+const EMAIL = /^[^@\s:|]+@[^@\s:|]+\.[A-Za-z]{2,}$/;
+/** A 2FA secret: base32, 16 to 64 letters, often written in groups of four. */
+const TWO_FA = /^[A-Z2-7]{16,64}$/;
+
+/**
+ * Best guess of each column's role from the first account line of lines.
+ * token, cookie, uid and proxy go to the first cell that looks like one (a
+ * second digit-only cell after the uid is a password, not another uid); an
+ * email and a 2FA key are named; a plain cell right after the uid or an
+ * email is that login's password. Everything else is skip.
+ */
+export function guessRoles(lines: string[], columns: number): Role[] {
+  let first = '';
+  for (const l of lines) {
+    const s = l.trim();
+    if (s !== '' && !s.startsWith('#')) {
+      first = s;
+      break;
+    }
+  }
   const cells = first === '' ? [] : first.split(/[|\t]/).map((c) => c.replace(/^["' \t]+|["' \t]+$/g, ''));
   const roles: Role[] = [];
+  const taken = new Set<Role>();
+  const take = (r: Role): boolean => (taken.has(r) ? false : (taken.add(r), true));
   for (let i = 0; i < columns; i++) {
     const c = cells[i] ?? '';
+    const prev = roles[i - 1];
     let r: Role = 'skip';
-    if (c.includes('c_user=') || c.includes('xs=')) r = 'cookie';
-    else if (TOKEN.test(c)) r = 'token';
-    else if (UID.test(c)) r = 'uid';
-    else if (autoProxy(c).ok || (c.includes('://') && parseProxy(c))) r = 'proxy';
+    if (c === '') r = 'skip';
+    else if (c.includes('c_user=') || c.includes('xs=')) r = take('cookie') ? 'cookie' : 'skip';
+    else if (TOKEN.test(c)) r = take('token') ? 'token' : 'skip';
+    else if (UID.test(c) && take('uid')) r = 'uid';
+    else if (!taken.has('proxy') && (autoProxy(c).ok || (c.includes('://') && parseProxy(c)))) r = (take('proxy'), 'proxy');
+    else if (EMAIL.test(c)) r = 'email';
+    else if (TWO_FA.test(c.replace(/ /g, ''))) r = '2fa';
+    else if (prev === 'uid' || prev === 'email') r = 'password';
     roles.push(r);
   }
+  return roles;
+}
+
+/**
+ * The custom order shown for n columns: the user's own pick where there is
+ * one, else the guess. When no column holds a token or cookie yet, the first
+ * column the user has not picked becomes token (Go needs one).
+ */
+export function customOrder(guess: Role[], picked: (Role | null)[], n: number): Role[] {
+  const roles: Role[] = [];
+  for (let i = 0; i < n; i++) roles.push(picked[i] ?? guess[i] ?? 'skip');
   if (!roles.some((r) => r === 'token' || r === 'cookie')) {
-    if (roles.length === 0) roles.push('token');
-    else roles[0] = 'token';
+    const free = roles.findIndex((_, i) => !picked[i]);
+    if (free >= 0) roles[free] = 'token';
   }
-  while (roles.length < 2) roles.push(roles.includes('proxy') ? 'skip' : 'proxy');
   return roles;
 }
 

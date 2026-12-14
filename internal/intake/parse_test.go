@@ -153,6 +153,76 @@ func TestCustomFormat(t *testing.T) {
 	}
 }
 
+// A shop export: uid|pass|2fa|email|emailpass|cookie|token|useragent|proxy
+// (9 columns) and wider lines up to the 12-column cap.
+func TestCustomWideOrders(t *testing.T) {
+	ua := "Mozilla/5.0 (Linux; Android 13; SM-A536E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+	nine := []string{"100089441207733", "Pass123", "JBSWY3DPEHPK3PXP", "a@b.com", "mailpw", ck2, tokA, ua, "45.86.201.14:8000:u1:p1"}
+	roles9 := []string{"uid", "password", "2fa", "email", "password", "cookie", "token", "skip", "proxy"}
+	for n := 9; n <= MaxCustomColumns; n++ {
+		cells := append([]string{}, nine...)
+		roles := append([]string{}, roles9...)
+		for len(cells) < n {
+			cells = append(cells, "extra")
+			roles = append(roles, "skip")
+		}
+		// The proxy moves to the last column so nothing past column 8 is lost.
+		cells[8], cells[n-1] = cells[n-1], cells[8]
+		roles[8], roles[n-1] = roles[n-1], roles[8]
+		got := Parse(strings.Join(cells, "|"), FormatCustom, roles)
+		l := got[0]
+		if l.Err != "" || l.Login != fb.LoginToken || l.Secret != tokA || l.Cookie != ck2 || l.Proxy != "http://u1:p1@45.86.201.14:8000" || l.UIDHint != "100072318855102" || !l.UIDSure {
+			t.Errorf("%d columns: %+v", n, l)
+		}
+	}
+	// Tabs split the same way.
+	got := Parse(strings.Join(nine, "\t"), FormatCustom, roles9)
+	if got[0].Err != "" || got[0].Proxy != "http://u1:p1@45.86.201.14:8000" {
+		t.Errorf("tab line: %+v", got[0])
+	}
+}
+
+func TestCustomColumnCap(t *testing.T) {
+	roles := make([]string, MaxCustomColumns)
+	for i := range roles {
+		roles[i] = "skip"
+	}
+	roles[0] = "token"
+	if got := Parse(tokA, FormatCustom, roles); got[0].Err != "" {
+		t.Errorf("%d columns must be accepted: %q", MaxCustomColumns, got[0].Err)
+	}
+	got := Parse(tokA, FormatCustom, append(roles, "skip"))
+	if got[0].Err != "Too many columns. Use at most 12." {
+		t.Errorf("13 columns: %q", got[0].Err)
+	}
+	got = Parse("x|"+tokA, FormatCustom, []string{"skip", "bogus"})
+	if got[0].Err != `Unknown column "bogus". Use token, cookie, proxy, uid, password, 2fa, email or skip.` {
+		t.Errorf("unknown role: %q", got[0].Err)
+	}
+	// A user agent column has no role of its own: it is not stored.
+	if got = Parse(tokA+"|Mozilla/5.0", FormatCustom, []string{"token", "user agent"}); got[0].Err == "" {
+		t.Errorf("user agent is not a role")
+	}
+}
+
+// password, 2fa and email are read past like skip: a value that looks like a
+// uid, a proxy, a token or a cookie is never taken from those columns.
+func TestCustomSkipLikeRoles(t *testing.T) {
+	for _, r := range []string{"password", "2fa", "email", "skip"} {
+		for _, v := range []string{"100089441207733", "1.2.3.4:80", "not a proxy:x:y:z:w", tokB, ck4} {
+			got := Parse(v+"|"+tokA, FormatCustom, []string{r, "token"})
+			l := got[0]
+			if l.Err != "" || l.Secret != tokA || l.Cookie != "" || l.Proxy != "" || l.UIDHint != "" {
+				t.Errorf("%s=%q: %+v", r, v, l)
+			}
+		}
+	}
+	// Only these columns: still no token or cookie.
+	if got := Parse("a@b.com|pw|JBSWY3DPEHPK3PXP", FormatCustom, []string{"email", "password", "2fa"}); got[0].Err != "Choose which column holds the token or cookie." {
+		t.Errorf("no secret column: %q", got[0].Err)
+	}
+}
+
 func TestDuplicates(t *testing.T) {
 	text := tokA + "\n" + ck2 + "\n" + tokA + "\n" + "100072318855102|" + tokB + "\n" + tokB
 	got := Parse(text, FormatAuto, nil)

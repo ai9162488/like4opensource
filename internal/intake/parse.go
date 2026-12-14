@@ -53,10 +53,22 @@ var (
 	pairRun = regexp.MustCompile(`[A-Za-z0-9_.\-]+=[^;\s|,"]*(?:(?:;[ ]*|[ ]+)[A-Za-z0-9_.\-]+=[^;\s|,"]*)*`)
 )
 
-var customRoles = map[string]bool{"token": true, "cookie": true, "proxy": true, "uid": true, "skip": true}
+// customRoles are the column names a custom order may use. password, 2fa and
+// email name columns the tool reads past like skip: they are never stored or
+// logged, the names only tell the user which column is which.
+var customRoles = map[string]bool{
+	"token": true, "cookie": true, "proxy": true, "uid": true,
+	"password": true, "2fa": true, "email": true, "skip": true,
+}
+
+// MaxCustomColumns is the most columns a custom order may name (the UI's
+// column picker stops at the same number). Cells past the last named column
+// are ignored.
+const MaxCustomColumns = 12
 
 // Parse splits text into lines and parses each one. custom lists column roles
-// (token cookie proxy uid skip) and is used only with FormatCustom.
+// (token cookie proxy uid password 2fa email skip) and is used only with
+// FormatCustom.
 func Parse(text string, f Format, custom []string) []Line {
 	var out []Line
 	seenUID := map[string]int{}
@@ -101,9 +113,12 @@ func parseLine(s string, f Format, custom []string) Line {
 	case FormatEmail:
 		return explicit(s, []string{"skip", "skip", "cookie", "proxy"})
 	case FormatCustom:
+		if len(custom) > MaxCustomColumns {
+			return Line{Err: fmt.Sprintf("Too many columns. Use at most %d.", MaxCustomColumns)}
+		}
 		for _, r := range custom {
 			if !customRoles[r] {
-				return Line{Err: fmt.Sprintf("Unknown column %q. Use token, cookie, proxy, uid or skip.", r)}
+				return Line{Err: fmt.Sprintf("Unknown column %q. Use token, cookie, proxy, uid, password, 2fa, email or skip.", r)}
 			}
 		}
 		hasSecret := false
@@ -249,6 +264,7 @@ func explicit(s string, roles []string) Line {
 			if uidRe.MatchString(c) {
 				fl.uid = c
 			}
+		default: // password, 2fa, email, skip: read past, never kept
 		}
 	}
 	return build(fl)

@@ -92,7 +92,7 @@
       </div>
       <div>
         <dt>Earned</dt>
-        <dd><span class="num">{fmtUSDC(a.earnedToday, true)}</span> <small>{cur} today</small></dd>
+        <dd><span class="num">{fmtUSDC(a.earnedToday, true)}</span> <small class="nw">{cur} today</small></dd>
       </div>
       <div>
         <dt>Jobs today</dt>
@@ -163,6 +163,8 @@
   .kv dt { color: var(--mu); }
   .kv dd { margin: 0; min-width: 0; color: var(--tx); }
   .kv dd small { color: var(--mu); }
+  /* A long amount moves "USDCoin today" to the next line in one piece. */
+  .kv dd small.nw { white-space: nowrap; }
   .kv dd small.bad { color: var(--da); }
   .kv dd .fix { margin-left: 6px; }
   .kv .num { font-family: var(--f-mono); font-weight: 500; }

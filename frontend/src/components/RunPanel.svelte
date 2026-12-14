@@ -4,6 +4,7 @@
   import { say } from '../lib/ui';
   import { plural, restartCount, updateLocked } from '../lib/update';
   import { fmtUSDC, currencyLabel } from '../lib/money';
+  import { fitText } from '../lib/fit';
   import { KIND_CHIPS, chipOn, toggleChip } from '../lib/kinds';
   import { canCapDown as capDownOK, canCapUp as capUpOK, nextCap } from '../lib/cap';
   import type { KindChip } from '../lib/kinds';
@@ -19,6 +20,7 @@
   $: ready = $accounts.filter(isRunnable).length;
   $: activeN = $accounts.filter((a) => a.active).length;
   $: cur = currencyLabel($profile.Currency);
+  $: earned = fmtUSDC($today.total, true);
 
   // Stop all lets jobs in hand finish (up to 20 s); keep the button busy meanwhile.
   let stopping = false;
@@ -97,7 +99,8 @@
 <div class="left">
   <div class="earn">
     <div class="lbl">Earned today</div>
-    <div class="big">{fmtUSDC($today.total, true)}<small>{cur}</small></div>
+    <!-- A longer number gets a smaller font so the unit always fits (+1.2840 keeps 40 px). -->
+    <div class="big" use:fitText={{ key: `${earned} ${cur}`, min: 18 }}>{earned}<small>{cur}</small></div>
     <HourBars byHour={$today.byHour} now={$now} />
   </div>
 
@@ -189,6 +192,10 @@
   .left > * { flex: none; }
   .earn .big { font-family: var(--f-display); font-size: 40px; font-weight: 600; letter-spacing: -.03em; line-height: 1.1; margin-top: 4px; }
   .earn .big small { font-size: 15px; font-weight: 500; color: var(--mu); letter-spacing: 0; margin-left: 6px; }
+  .earn .big { white-space: nowrap; }
+  /* Only past the smallest size (a number far above 99999): the unit goes under it. */
+  .earn .big:global(.wrap) { white-space: normal; overflow-wrap: anywhere; }
+  .earn .big:global(.wrap) small { display: block; margin-left: 0; }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--ln); border-radius: 10px; background: var(--s1); }
   .stats div { padding: 10px 12px; }
   .stats div + div { border-left: 1px solid var(--ln); }

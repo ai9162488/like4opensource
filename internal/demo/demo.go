@@ -32,6 +32,21 @@ const EnvVar = "L4L_DEMO"
 // Enabled reports whether the app should run on demo data.
 func Enabled() bool { return os.Getenv(EnvVar) == "1" }
 
+// EnvEarned (with L4L_DEMO=1) replaces today's seeded earnings, e.g.
+// L4L_DEMO_EARNED=12345.6789: the Earned today total and the first account's
+// amount both show it, to check how large numbers fit.
+const EnvEarned = "L4L_DEMO_EARNED"
+
+// earnedOverride is EnvEarned as a number, or 0 when unset or not a
+// positive amount below one billion.
+func earnedOverride() float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv(EnvEarned)), 64)
+	if err != nil || !(v > 0 && v < 1e9) {
+		return 0
+	}
+	return v
+}
+
 // Account states as the app saves them (engine labels).
 const (
 	stReady         = ""
@@ -272,10 +287,15 @@ func writeDay(dir string, now time.Time) error {
 	for _, v := range hourShape {
 		shape += v
 	}
+	total := seedTotal
+	big := earnedOverride()
+	if big > 0 {
+		total = big
+	}
 	h0 := now.Hour() - len(hourShape) + 1
 	for i, v := range hourShape {
 		if h := h0 + i; h >= 0 {
-			ds.ByHour[h] = seedTotal * v / shape
+			ds.ByHour[h] = total * v / shape
 		}
 	}
 	for _, s := range seeds {
@@ -283,6 +303,9 @@ func writeDay(dir string, now time.Time) error {
 			ds.ByUID[s.uid] = s.earned
 			ds.JobsByUID[s.uid] = s.jobs
 		}
+	}
+	if big > 0 {
+		ds.ByUID[seeds[0].uid] = big
 	}
 	for _, v := range ds.ByHour {
 		ds.Total += v

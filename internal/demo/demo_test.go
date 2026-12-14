@@ -2,7 +2,9 @@ package demo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +56,40 @@ func TestSeedWritesEveryState(t *testing.T) {
 	set, _ := store.LoadSettings()
 	if set.APIToken == "" {
 		t.Error("settings have no API token, the demo would open on the connect screen")
+	}
+}
+
+func TestEarnedOverride(t *testing.T) {
+	at := time.Date(2026, 12, 14, 15, 0, 0, 0, time.Local) // all nine chart hours fall today
+	day := func(env string) vault.DayStats {
+		t.Helper()
+		t.Setenv(EnvEarned, env)
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "stats"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeDay(dir, at); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(filepath.Join(dir, "stats", at.Format("2006-01-02")+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ds vault.DayStats
+		if err := json.Unmarshal(b, &ds); err != nil {
+			t.Fatal(err)
+		}
+		return ds
+	}
+	ds := day("12345.6789")
+	if math.Abs(ds.Total-12345.6789) > 1e-6 || ds.ByUID[seeds[0].uid] != 12345.6789 {
+		t.Errorf("override: total %v, first account %v", ds.Total, ds.ByUID[seeds[0].uid])
+	}
+	for _, bad := range []string{"", "abc", "-5", "0", "NaN", "Inf", "1e12"} {
+		ds = day(bad)
+		if math.Abs(ds.Total-seedTotal) > 1e-9 || ds.ByUID[seeds[0].uid] != seeds[0].earned {
+			t.Errorf("%q: total %v, first account %v; want the seeded numbers", bad, ds.Total, ds.ByUID[seeds[0].uid])
+		}
 	}
 }
 

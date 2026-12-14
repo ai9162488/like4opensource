@@ -445,3 +445,50 @@ func TestCorruptManifestFileStartsDefault(t *testing.T) {
 		t.Fatalf("generation %q", g)
 	}
 }
+
+func TestRecheckUpdate(t *testing.T) {
+	var offline atomic.Bool
+	mk := func(cur string) *App {
+		store, err := vault.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Close)
+		a := newApp(appDeps{Store: store, Version: cur, UI: &fakeUI{},
+			FetchManifest: func(context.Context) (*selfupdate.Release, error) {
+				if offline.Load() {
+					return nil, errors.New("offline")
+				}
+				return manifestRel(), nil
+			},
+			NewRunner: func(engine.Deps) runner { return &fakeRunner{} }})
+		t.Cleanup(a.stopBase)
+		return a
+	}
+	ctx := context.Background()
+
+	// Current release, no cached manifest (it sends like4likes_1): the
+	// manifest moves it to like4likes_2, the engine retries.
+	a := mk("0.1.2")
+	if changed, err := a.recheckUpdate(ctx); !changed || err != nil {
+		t.Fatalf("current tool, no cache: %v %v", changed, err)
+	}
+	// Asked again with the new generation already sent: nothing newer exists.
+	if changed, err := a.recheckUpdate(ctx); changed || !errors.Is(err, errNoNewerRelease) {
+		t.Fatalf("no newer release: %v %v", changed, err)
+	}
+	// Outdated tool: the generation cannot change, update mode.
+	b := mk("0.1.1")
+	if changed, err := b.recheckUpdate(ctx); changed || err != nil {
+		t.Fatalf("outdated tool: %v %v", changed, err)
+	}
+	// Offline: unknown without a saved manifest, update mode with one.
+	offline.Store(true)
+	c := mk("0.1.1")
+	if _, err := c.recheckUpdate(ctx); err == nil {
+		t.Fatal("offline, no manifest: want an error")
+	}
+	if changed, err := b.recheckUpdate(ctx); changed || err != nil {
+		t.Fatalf("offline, saved mandatory manifest: %v %v", changed, err)
+	}
+}

@@ -325,6 +325,7 @@ func newApp(d appDeps) *App {
 		Store:    a.store,
 		Sink:     appSink{a},
 		Now:      d.Now,
+		Recheck:  a.recheckUpdate,
 	})
 	a.eng.OnChange(a.onEngineChange)
 	if set.APIToken != "" {
@@ -1242,6 +1243,35 @@ func (a *App) CheckUpdate() (*selfupdate.Release, error) {
 	}
 	a.setRelease(rel)
 	return rel, nil
+}
+
+// errNoNewerRelease: like4likes refused this tool version, yet no newer
+// release is known, so update mode would have nothing to install.
+var errNoNewerRelease = errors.New("like4likes asked for an update but no newer release is listed")
+
+// recheckUpdate is the engine's Recheck: after UPDATE_REQUIRED it fetches the
+// manifest again and says whether the generation the client sends changed
+// (a retry can then succeed). changed=false with no error means this tool is
+// outdated for good (update mode). An error means "cannot tell now", so the
+// engine backs off and asks again: a failed fetch is an error unless the
+// saved manifest already says this tool is below the minimum version, and an
+// unchanged generation without a newer release is an error too (nothing to
+// install, so update mode would never end).
+func (a *App) recheckUpdate(ctx context.Context) (bool, error) {
+	before := a.generation()
+	if _, err := a.CheckUpdate(); err != nil {
+		if a.mandatory() {
+			return false, nil
+		}
+		return false, err
+	}
+	if a.generation() != before {
+		return true, nil
+	}
+	if a.mandatory() {
+		return false, nil
+	}
+	return false, errNoNewerRelease
 }
 
 // loadManifest reads the manifest saved by an earlier run.

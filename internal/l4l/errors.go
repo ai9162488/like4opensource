@@ -16,6 +16,9 @@ const (
 	CodeDenied         = "DENIED"
 	CodeBadRequest     = "BAD_REQUEST"
 	CodeExpired        = "EXPIRED"
+	// CodeUpdateRequired: the tool generation sent is outdated; only fetching
+	// is refused, reporting a finished task still works.
+	CodeUpdateRequired = "UPDATE_REQUIRED"
 )
 
 // ReasonUnderReview is the reason attached to ACCOUNT_LOCKED when the

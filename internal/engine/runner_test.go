@@ -1257,3 +1257,182 @@ func TestRunAllRestartsDeadTokenOnceCookieAdded(t *testing.T) {
 	e.r.RunAll()
 	waitFor(t, "fetch", func() bool { return len(e.api.fetchesFor("1001")) >= 1 })
 }
+
+// recheckStub is a scripted Deps.Recheck.
+type recheckStub struct {
+	mu      sync.Mutex
+	calls   int
+	changed bool
+	err     error
+}
+
+func (c *recheckStub) fn(ctx context.Context) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	return c.changed, c.err
+}
+
+func (c *recheckStub) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func TestUpdateRequiredStopsFetchesButFinishesJobInHand(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+	rc := &recheckStub{changed: false}
+	e.r.d.Recheck = rc.fn
+	e.script("A", task("job1", "like", "111", 1000))
+	e.script("B", apiErr(l4l.CodeUpdateRequired, "tool_outdated"))
+	inPerform := make(chan struct{})
+	release := make(chan struct{})
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		close(inPerform)
+		<-release
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.r.Start("A")
+	<-inPerform
+	e.r.Start("B")
+	waitFor(t, "update mode", e.r.Updating)
+	if closed(e.r.UpdateIdle()) {
+		t.Fatal("UpdateIdle closed while a job is still being performed")
+	}
+	if got := e.r.RunningAtUpdate(); !reflect.DeepEqual(got, []string{"A", "B"}) {
+		t.Fatalf("RunningAtUpdate = %v, want [A B]", got)
+	}
+	close(release)
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateIdle never closed")
+	}
+	if got := e.api.reportList(); len(got) != 1 || got[0].job != "job1" || !got[0].success {
+		t.Fatalf("reports = %+v, want job1 reported done", got)
+	}
+	e.waitIdle()
+	if n := len(e.api.fetchesFor("A")); n != 1 {
+		t.Fatalf("A fetched %d times, want 1 (none after update mode)", n)
+	}
+	if n := len(e.api.fetchesFor("B")); n != 1 {
+		t.Fatalf("B fetched %d times, want 1", n)
+	}
+	// Starting an account in update mode does not fetch either.
+	e.r.Start("A")
+	e.waitIdle()
+	if n := len(e.api.fetchesFor("A")); n != 1 {
+		t.Fatalf("A fetched after update mode: %d", n)
+	}
+}
+
+func TestUpdateRequiredIdleClosesAtOnceWhenNothingInFlight(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	e.script("A", apiErr(l4l.CodeUpdateRequired, "tool_outdated"))
+	e.r.Start("A") // no Recheck dependency: straight to update mode
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateIdle never closed")
+	}
+	if !e.r.Updating() {
+		t.Fatal("not in update mode")
+	}
+}
+
+func TestUpdateRequiredRecheckChangedRetriesWithoutUpdateMode(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired, "tool_outdated"), task("job1", "like", "111", 1000))
+	e.r.Start("A")
+	waitFor(t, "report", func() bool { return len(e.api.reportList()) == 1 })
+	if rc.count() != 1 {
+		t.Fatalf("recheck calls = %d, want 1", rc.count())
+	}
+	if e.r.Updating() || closed(e.r.UpdateIdle()) {
+		t.Fatal("update mode entered although the generation changed")
+	}
+	if n := len(e.sleeper.forUID("A")); n > 1 {
+		t.Fatalf("retry waited (%d sleeps), want an immediate retry", n)
+	}
+}
+
+func TestUpdateRequiredStillRefusedAfterRecheckEntersUpdateMode(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
+	e.r.Start("A")
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("no update mode: the loop would retry forever")
+	}
+	e.waitIdle()
+	if rc.count() != 1 || len(e.api.fetchesFor("A")) != 2 {
+		t.Fatalf("recheck calls = %d, fetches = %d, want 1 and 2", rc.count(), len(e.api.fetchesFor("A")))
+	}
+}
+
+func TestUpdateRequiredSuccessfulFetchResetsLoopGuard(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty),
+		apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
+	e.r.Start("A")
+	waitFor(t, "four fetches", func() bool { return len(e.api.fetchesFor("A")) >= 4 })
+	if rc.count() != 2 || e.r.Updating() {
+		t.Fatalf("recheck calls = %d, updating = %v, want 2 and false", rc.count(), e.r.Updating())
+	}
+}
+
+func TestUpdateRequiredRecheckErrorBacksOff(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	rc := &recheckStub{err: errors.New("manifest unreachable")}
+	e.r.d.Recheck = rc.fn
+	e.script("A", apiErr(l4l.CodeUpdateRequired), apiErr(l4l.CodeEmpty))
+	e.r.Start("A")
+	waitFor(t, "second fetch", func() bool { return len(e.api.fetchesFor("A")) >= 2 })
+	if got := durations(e.sleeper.forUID("A")); len(got) == 0 || got[0] != 60*time.Second {
+		t.Fatalf("sleeps = %v, want a 60s back-off first", got)
+	}
+	if e.r.Updating() {
+		t.Fatal("update mode after a failed recheck")
+	}
+}
+
+func TestUpdateRequiredTwoAccountsOneRecheck(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+	e.setSettings(func(s *vault.Settings) { s.Parallel = 2 })
+	rc := &recheckStub{changed: true}
+	e.r.d.Recheck = rc.fn
+	gate := make(chan struct{})
+	var arrived atomic.Int32
+	block := func([]string) ([]l4l.Task, error) {
+		arrived.Add(1)
+		<-gate
+		return nil, &l4l.APIError{Code: l4l.CodeUpdateRequired}
+	}
+	e.script("A", block, apiErr(l4l.CodeEmpty))
+	e.script("B", block, apiErr(l4l.CodeEmpty))
+	e.r.Start("A", "B")
+	waitFor(t, "both fetching", func() bool { return arrived.Load() == 2 })
+	close(gate)
+	waitFor(t, "both retried", func() bool {
+		return len(e.api.fetchesFor("A")) >= 2 && len(e.api.fetchesFor("B")) >= 2
+	})
+	if rc.count() != 1 || e.r.Updating() {
+		t.Fatalf("recheck calls = %d, updating = %v, want 1 and false", rc.count(), e.r.Updating())
+	}
+}

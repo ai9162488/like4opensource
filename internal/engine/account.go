@@ -68,7 +68,7 @@ func (r *Runner) runAccount(ctx context.Context, a *acctRun, h *runHandle, acc v
 				s.State, s.Note = Running, ""
 			}
 		})
-		n := r.cycle(ctx, a, h, lp)
+		n := r.runCycle(ctx, a, h, lp)
 		if n.delay > 0 && !n.stop && ctx.Err() == nil {
 			_ = r.d.Sleep(ctx, n.delay)
 		}
@@ -131,8 +131,9 @@ func WrongAccountNote(uid string) string {
 
 // Notes of the saved pauses.
 const (
-	noteFailPause   = "Paused after 10 failed jobs in a row"
-	noteBadReqPause = "like4likes rejected the request — will retry in 30 min"
+	noteFailPause      = "Paused after 10 failed jobs in a row"
+	noteBadReqPause    = "like4likes rejected the request — will retry in 30 min"
+	noteCheckingUpdate = "Checking for a tool update"
 )
 
 // halt ends the run in a problem state.
@@ -154,6 +155,16 @@ func deadLoginState(login fb.LoginKind, note string) string {
 		return CookieExpired
 	}
 	return TokenExpired
+}
+
+// runCycle is cycle counted as in flight for update mode; in update mode it
+// does nothing and ends the loop.
+func (r *Runner) runCycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) next {
+	if !r.beginCycle() {
+		return next{stop: true}
+	}
+	defer r.endCycle()
+	return r.cycle(ctx, a, h, lp)
 }
 
 // cycle does one turn while holding a work slot: login check when due, daily
@@ -190,10 +201,14 @@ func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) 
 		return next{wait: until.Sub(now), state: Waiting, note: "like4likes is busy"}
 	}
 
+	epoch := r.fetchEpoch()
 	tasks, err := r.d.API.FetchTasks(ctx, lp.acc.UID, kinds, 1)
 	var ae *l4l.APIError
 	if err == nil || (errors.As(err, &ae) && ae.Code != l4l.CodeBadRequest) {
 		lp.badReqs = 0 // like4likes understood the request
+	}
+	if err == nil || (errors.As(err, &ae) && ae.Code != l4l.CodeUpdateRequired) {
+		r.fetchAnswered(epoch)
 	}
 	if err == nil && len(tasks) > 0 {
 		// Even if Stop landed meanwhile: the task is ours now and is reported.
@@ -203,7 +218,7 @@ func (r *Runner) cycle(ctx context.Context, a *acctRun, h *runHandle, lp *loop) 
 		return next{stop: true}
 	}
 	if err != nil {
-		return r.fetchFailed(ctx, a, h, lp, err)
+		return r.fetchFailed(ctx, a, h, lp, err, epoch)
 	}
 	return next{wait: 20 * time.Second, state: Waiting, note: noteNoJobs}
 }
@@ -320,7 +335,7 @@ func has(list []string, s string) bool {
 }
 
 // fetchFailed applies the like4likes wait rules to a failed fetch.
-func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *loop, err error) next {
+func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *loop, err error, epoch int) next {
 	uid := lp.acc.UID
 	var ae *l4l.APIError
 	if !errors.As(err, &ae) {
@@ -362,6 +377,8 @@ func (r *Runner) fetchFailed(ctx context.Context, a *acctRun, h *runHandle, lp *
 	case l4l.CodeAccountLocked, l4l.CodeDenied:
 		r.blockAll(ae.Code)
 		return next{stop: true}
+	case l4l.CodeUpdateRequired:
+		return r.updateRequired(ctx, epoch)
 	}
 	// BAD_REQUEST, EXPIRED or unknown: log, drop the call, go on after a pause.
 	r.log().Warn("engine: fetch rejected", "uid", uid, "err", ae)

@@ -47,6 +47,13 @@ type Deps struct {
 	Now       func() time.Time
 	Sleep     func(ctx context.Context, d time.Duration) error
 	Rand      *rand.Rand
+	// Recheck is asked after like4likes answered UPDATE_REQUIRED. It re-reads
+	// the release manifest and reports whether the generation the tool sends
+	// has changed, so one retry can succeed (changed=true). changed=false with
+	// no error means the tool really is outdated: update mode starts. A
+	// non-nil error means "could not tell": fetching backs off 60 s and tries
+	// again, no update mode. Nil Recheck: UPDATE_REQUIRED means update mode.
+	Recheck func(ctx context.Context) (changed bool, err error)
 }
 
 // Timing rules (spec §4–§6).
@@ -59,6 +66,7 @@ const (
 	failPauseFor   = 30 * time.Minute
 	noKindsWait    = 60 * time.Second
 	retryWait      = 30 * time.Second
+	recheckWait    = 60 * time.Second
 	invalidWait    = 30 * time.Second
 	maxNetFails    = 3
 	maxFailStreak  = 10
@@ -88,6 +96,18 @@ type Runner struct {
 	listeners  []func()
 
 	holdMu sync.Mutex // serialises holds.json writes (snapshot + write)
+
+	// Update mode (UPDATE_REQUIRED). recheckMu serialises Recheck calls;
+	// uMu guards the fields below it (taken after mu, never before).
+	recheckMu  sync.Mutex
+	uMu        sync.Mutex
+	updating   bool
+	inflight   int           // cycles that began before update mode (or none yet)
+	idle       chan struct{} // closed once updating and inflight == 0
+	idleClosed bool
+	atUpdate   []string // accounts running when update mode began
+	epoch      int      // counts Recheck answers "generation changed"
+	rechecked  bool     // the current epoch's retry has not yet succeeded
 
 	wg      sync.WaitGroup
 	randMu  sync.Mutex
@@ -148,6 +168,7 @@ func NewRunner(d Deps) *Runner {
 		autoAdded: map[string]bool{},
 		blocks:    map[string]map[string]time.Time{},
 		pauses:    map[string]vault.Pause{},
+		idle:      make(chan struct{}),
 	}
 	r.pool = &slotPool{limit: r.parallel}
 	r.loadHolds()
@@ -431,6 +452,144 @@ func (r *Runner) OnChange(f func()) {
 	r.mu.Lock()
 	r.listeners = append(r.listeners, f)
 	r.mu.Unlock()
+}
+
+// Updating reports whether update mode is on: like4likes refused this tool
+// version and the generation did not change after a re-check. No account
+// fetches any more; jobs in hand finish and are reported.
+func (r *Runner) Updating() bool {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	return r.updating
+}
+
+// UpdateIdle returns a channel that closes once update mode is on and no
+// account is in the middle of a cycle (fetch, job, report). It never closes
+// when update mode is never entered.
+func (r *Runner) UpdateIdle() <-chan struct{} { return r.idle }
+
+// RunningAtUpdate lists the accounts whose loops were alive when update mode
+// began (in the order they were first seen), so the app can start them again
+// after the update. Nil before update mode.
+func (r *Runner) RunningAtUpdate() []string {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	return append([]string(nil), r.atUpdate...)
+}
+
+// enterUpdateMode stops all fetching for good (until the app restarts).
+// Loops still working finish their cycle, then end.
+func (r *Runner) enterUpdateMode() {
+	r.mu.Lock()
+	var running []string
+	for _, uid := range r.order {
+		if a := r.accts[uid]; a.run != nil && !a.run.stopping {
+			running = append(running, uid)
+		}
+	}
+	r.uMu.Lock()
+	if r.updating {
+		r.uMu.Unlock()
+		r.mu.Unlock()
+		return
+	}
+	r.updating = true
+	r.atUpdate = running
+	r.closeIdleLocked()
+	r.uMu.Unlock()
+	r.mu.Unlock()
+	r.log().Warn("engine: like4likes requires a newer tool, no more fetching", "accounts", len(running))
+	r.changed()
+}
+
+// closeIdleLocked closes the idle channel when update mode is on and nothing
+// is in flight. uMu must be held.
+func (r *Runner) closeIdleLocked() {
+	if r.updating && r.inflight == 0 && !r.idleClosed {
+		r.idleClosed = true
+		close(r.idle)
+	}
+}
+
+// beginCycle registers a cycle as in flight; false in update mode (the loop
+// must end instead of fetching).
+func (r *Runner) beginCycle() bool {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	if r.updating {
+		return false
+	}
+	r.inflight++
+	return true
+}
+
+func (r *Runner) endCycle() {
+	r.uMu.Lock()
+	r.inflight--
+	r.closeIdleLocked()
+	r.uMu.Unlock()
+}
+
+// fetchEpoch is read before a fetch; fetchAnswered / updateRequired use it to
+// tell a request sent with the old generation from one sent with the new.
+func (r *Runner) fetchEpoch() int {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	return r.epoch
+}
+
+// fetchAnswered re-arms the re-check once a fetch got a normal answer.
+func (r *Runner) fetchAnswered(epoch int) {
+	r.uMu.Lock()
+	if epoch == r.epoch {
+		r.rechecked = false
+	}
+	r.uMu.Unlock()
+}
+
+// updateRequired handles an UPDATE_REQUIRED answer to a fetch that began in
+// the given epoch: re-check the manifest once; retry at once when the
+// generation changed; when the retry is refused too (or nothing changed),
+// start update mode, so there is never an endless retry loop.
+func (r *Runner) updateRequired(ctx context.Context, epoch int) next {
+	r.recheckMu.Lock()
+	defer r.recheckMu.Unlock()
+	if r.Updating() {
+		return next{stop: true}
+	}
+	r.uMu.Lock()
+	cur, retried := r.epoch, r.rechecked
+	r.uMu.Unlock()
+	switch {
+	case epoch < cur: // sent before another account's re-check changed the generation
+		return next{}
+	case retried: // sent with the new generation and still refused
+		r.enterUpdateMode()
+		return next{stop: true}
+	case r.d.Recheck == nil:
+		r.enterUpdateMode()
+		return next{stop: true}
+	}
+	if until := r.pausedUntil(); until.After(r.d.Now()) {
+		return next{wait: until.Sub(r.d.Now()), state: Waiting, note: noteCheckingUpdate}
+	}
+	changed, err := r.d.Recheck(ctx)
+	switch {
+	case ctx.Err() != nil:
+		return next{stop: true}
+	case err != nil:
+		r.log().Warn("engine: update re-check failed", "err", err)
+		r.pauseAll(r.d.Now().Add(recheckWait))
+		return next{wait: recheckWait, state: Waiting, note: noteCheckingUpdate}
+	case !changed:
+		r.enterUpdateMode()
+		return next{stop: true}
+	}
+	r.uMu.Lock()
+	r.epoch++
+	r.rechecked = true
+	r.uMu.Unlock()
+	return next{}
 }
 
 // GlobalBlock reports a condition affecting every account: DENIED or

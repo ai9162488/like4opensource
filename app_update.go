@@ -112,12 +112,14 @@ func (a *App) releaseCheckHold() {
 }
 
 // noteStopped records accounts the farmer stopped (nil = all) while an
-// update is under way, so they are not started again after it.
+// update holds the accounts, so they are not started again after it. A Stop
+// during an "Update now" download is not kept: the farmer may start the
+// account again, and the running ones are read after the download.
 func (a *App) noteStopped(uids []string) {
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
 	f := a.flow
-	if f == nil {
+	if f == nil || !f.locked {
 		return
 	}
 	if uids == nil {
@@ -214,11 +216,22 @@ func (a *App) inFlight() int {
 // refreshFinishing sends the new number of jobs in hand while the update
 // waits for them.
 func (a *App) refreshFinishing() {
+	finishing := func() *UpdateState {
+		if s := a.updState; s != nil && s.Phase == phaseFinishing {
+			return s
+		}
+		return nil
+	}
+	a.flowMu.Lock()
+	s := finishing()
+	a.flowMu.Unlock()
+	if s == nil { // no update waiting for jobs: no engine snapshot
+		return
+	}
 	n := a.inFlight()
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
-	s := a.updState
-	if s == nil || s.Phase != phaseFinishing || s.InFlight == n {
+	if s = finishing(); s == nil || s.InFlight == n {
 		return
 	}
 	c := *s
@@ -259,8 +272,9 @@ func (a *App) targetVersion() string {
 // ---- resume after an update ----
 
 // loadResume reads the record of an update and deletes it at once, so a
-// crash while starting never starts the accounts twice. Without a
-// connection the accounts cannot run, so the record is dropped.
+// crash while starting never starts the accounts twice (a normal exit
+// before they start saves them again: keepCarry). Without a connection the
+// accounts cannot run, so the record is dropped.
 func (a *App) loadResume(connected bool) {
 	log := a.store.Logger()
 	rec, found, err := a.store.LoadResume()
@@ -287,8 +301,33 @@ func (a *App) loadResume(connected bool) {
 		log.Info("app: old resume record", "age", age.Round(time.Minute).String())
 	}
 	a.flowMu.Lock()
-	a.carry, a.carryTries = rec.UIDs, tries
+	a.carry, a.carryTries, a.carryTo = rec.UIDs, tries, rec.ToVersion
 	a.flowMu.Unlock()
+}
+
+// putCarry gives back accounts taken with takeCarry that could not start.
+func (a *App) putCarry(uids []string, tries int) {
+	a.flowMu.Lock()
+	defer a.flowMu.Unlock()
+	a.carry = append(append([]string(nil), uids...), a.carry...)
+	a.carryTries = max(a.carryTries, tries)
+}
+
+// keepCarry saves the accounts of the last update that have not started
+// yet, at exit, so the next start runs them. FromVersion is this version and
+// InstallerRan false: no install is pending, and carryTries already counts
+// an install that did not apply.
+func (a *App) keepCarry() {
+	a.flowMu.Lock()
+	uids, tries, to := a.carry, a.carryTries, a.carryTo
+	a.flowMu.Unlock()
+	if len(uids) == 0 {
+		return
+	}
+	rec := vault.Resume{UIDs: uids, FromVersion: a.d.Version, ToVersion: to, SavedAt: a.d.Now(), Tries: tries}
+	if err := a.store.SaveResume(rec); err != nil {
+		a.store.Logger().Warn("app: save accounts to start later", "err", err)
+	}
 }
 
 // takeCarry hands out the accounts of the resume record once.
@@ -303,8 +342,14 @@ func (a *App) takeCarry() ([]string, int) {
 // resumeAccounts starts the accounts that ran before the update (once).
 // Accounts that need a fix first stay stopped, as with Run all.
 func (a *App) resumeAccounts() {
-	uids, _ := a.takeCarry()
-	if len(uids) == 0 || !a.isConnected() || a.runLocked() != nil {
+	uids, tries := a.takeCarry()
+	if len(uids) == 0 || !a.isConnected() {
+		return
+	}
+	if a.runLocked() != nil {
+		// An update holds the accounts: it takes them along (InstallUpdate)
+		// or a later check starts them.
+		a.putCarry(uids, tries)
 		return
 	}
 	a.acctMu.Lock()
@@ -508,7 +553,7 @@ func (a *App) install(rel *selfupdate.Release, path, dir string, live []string) 
 
 // InstallUpdate is Update now: it downloads the release found by
 // CheckUpdate and verifies it while the accounts keep running, then stops
-// them (a job in hand is finished and reported, at most 45 s), saves which
+// them (a job in hand is finished and reported, at most drainWait), saves which
 // were running, starts the installer into the app's folder and quits. The
 // installer waits until the app has exited, then starts the new version,
 // which starts those accounts again. When the update is mandatory it is the
@@ -547,7 +592,9 @@ func (a *App) InstallUpdate() error {
 	a.flow.locked = true
 	a.flowMu.Unlock()
 	a.setUpdState(UpdateState{Phase: phaseFinishing, Version: rel.Version, InFlight: a.inFlight()}, time.Time{})
-	a.drain()
+	a.drainUpdate()
+	carry, _ := a.takeCarry() // saved by the last update, not started yet
+	live = append(live, carry...)
 	if err := a.install(rel, path, dir, live); err != nil {
 		// No update after all: carry on where the user was.
 		if restart := a.keepRestart(live); len(restart) > 0 && a.isConnected() {
@@ -556,6 +603,25 @@ func (a *App) InstallUpdate() error {
 		return a.endUpdate(err)
 	}
 	return nil
+}
+
+// drainUpdate stops every account and waits for the jobs in hand to be
+// finished and reported, at most drainWait (like the automatic update; not
+// the 45 s of an exit). Not update mode: if the install fails the accounts
+// start again in this run.
+func (a *App) drainUpdate() {
+	a.eng.StopAll()
+	done := make(chan struct{})
+	go func() {
+		a.eng.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-a.d.After(a.drainWait):
+		a.store.Logger().Warn("app: jobs still in hand, updating anyway", "after", a.drainWait.String())
+	case <-a.base.Done():
+	}
 }
 
 // endUpdate ends an "Update now" that did not install: the lock is lifted,

@@ -600,6 +600,7 @@ type updEnv struct {
 	mu         sync.Mutex
 	manifest   *selfupdate.Release
 	dlErrs     []error // answers of successive downloads (nil = success)
+	dlBlock    chan struct{}
 	downloads  int
 	installs   []string
 	installErr error
@@ -671,6 +672,9 @@ func newUpdEnv(t *testing.T, dir, ver string, eng *fakeRunner, saved *selfupdate
 			e.mu.Unlock()
 			if err != nil {
 				return "", err
+			}
+			if e.dlBlock != nil {
+				<-e.dlBlock
 			}
 			progress(50, 100)
 			progress(100, 100)
@@ -1353,5 +1357,175 @@ func TestSavedMandatoryRolledBackAtStart(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	if e.eng.enteredCount() != 0 || len(e.ui.named(eventUpdateState)) != 0 || e.installCount() != 0 {
 		t.Fatal("updated after a rollback")
+	}
+}
+
+// The new version is closed before its first update check started the
+// saved accounts: they are saved again (no install pending, so the next
+// start does not count a failed install) and the next start runs them once.
+func TestResumeKeptWhenClosedBeforeFirstCheck(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+	e.app.d.FetchManifest = func(ctx context.Context) (*selfupdate.Release, error) {
+		<-ctx.Done() // the check never answers before the farmer closes the tool
+		return nil, ctx.Err()
+	}
+	e.app.startup(context.Background())
+	e.app.shutdown(context.Background())
+	if got := eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("started %v", got)
+	}
+	rec, found, _ := e.store.LoadResume()
+	if !found || strings.Join(rec.UIDs, ",") != "1001" || rec.FromVersion != "0.1.2" || rec.InstallerRan || rec.Tries != 0 {
+		t.Fatalf("record after close %+v found=%v", rec, found)
+	}
+	eng2 := &fakeRunner{}
+	nw := newUpdEnv(t, dir, "0.1.2", eng2, nil)
+	nw.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	nw.app.startup(context.Background())
+	waitUntil(t, "restart", func() bool { return len(eng2.startedUIDs()) > 0 })
+	if got := strings.Join(eng2.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+}
+
+// The saved accounts are due to start while an "Update now" holds the
+// accounts: they are kept, and that update saves them for the next start.
+func TestResumeWhileUpdateNowLockedIsKept(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	eng := &fakeRunner{}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running})
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.app.flowMu.Lock()
+	e.app.carry = []string{"1002"}
+	e.app.flow = &updateFlow{locked: true, dropped: map[string]bool{}}
+	e.app.flowMu.Unlock()
+	e.app.resumeAccounts()
+	if got := eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("started while locked %v", got)
+	}
+	e.app.flowMu.Lock()
+	kept := strings.Join(e.app.carry, ",")
+	e.app.flow = nil
+	e.app.flowMu.Unlock()
+	if kept != "1002" {
+		t.Fatalf("carry %q", kept)
+	}
+	if _, err := e.app.checkUpdate(e.app.base); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.app.InstallUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001,1002" {
+		t.Fatalf("record %+v", rec)
+	}
+}
+
+// "Update now" waits for the jobs in hand as long as the automatic update
+// (drainWait, not the 45 s of an exit), then installs; the bound still ends
+// a job that never finishes.
+func TestUpdateNowWaitsForJobsInHand(t *testing.T) {
+	for _, bound := range []bool{false, true} {
+		dir := seedDir(t, acc("1001"))
+		eng := &fakeRunner{waitCh: make(chan struct{})}
+		eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running, CurrentKind: "like"})
+		e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+		e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+		if _, err := e.app.CheckUpdate(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- e.app.InstallUpdate() }()
+		waits := e.clk.waitFor(t, 1)
+		if waits[0] != updateDrainWait {
+			t.Fatalf("wait %v", waits[0])
+		}
+		time.Sleep(30 * time.Millisecond)
+		if e.installCount() != 0 {
+			t.Fatal("installed while a job is in hand")
+		}
+		if st := lastState(t, e.ui); st.Phase != phaseFinishing || st.InFlight != 1 || st.Mandatory {
+			t.Fatalf("state %+v", st)
+		}
+		if bound {
+			e.clk.fire(0)
+		} else {
+			close(eng.waitCh)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if e.installCount() != 1 {
+			t.Fatalf("bound=%v installs %d", bound, e.installCount())
+		}
+		if bound {
+			close(eng.waitCh)
+		}
+	}
+}
+
+// A Stop during the "Update now" download is not remembered: the farmer
+// may start the account again before the accounts are read.
+func TestStopDuringUpdateNowDownloadNotKept(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	eng := &fakeRunner{}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running})
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.dlBlock = make(chan struct{})
+	if _, err := e.app.CheckUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- e.app.InstallUpdate() }()
+	waitUntil(t, "downloading", func() bool { return len(phases(e.ui)) > 0 })
+	e.app.StopAccounts([]string{"1001"})
+	if err := e.app.StartAccounts([]string{"1001"}); err != nil { // not locked while downloading
+		t.Fatal(err)
+	}
+	close(e.dlBlock)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" {
+		t.Fatalf("record %+v", rec)
+	}
+}
+
+// A manual "check for updates" that finds a mandatory release starts the
+// automatic update.
+func TestManualCheckStartsMandatory(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, nil)
+	e.manifest = mandatoryManifest()
+	if _, err := e.app.CheckUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+}
+
+// Engine changes with no update under way do not read the engine again.
+func TestRefreshFinishingIdleSkipsSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.eng.mu.Lock()
+	h.eng.snapCalls = 0
+	h.eng.mu.Unlock()
+	h.app.refreshFinishing()
+	h.eng.mu.Lock()
+	n := h.eng.snapCalls
+	h.eng.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("snapshots %d", n)
 	}
 }

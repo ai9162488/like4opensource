@@ -264,6 +264,7 @@ type App struct {
 	// carryTries: installs of it that did not apply.
 	carry      []string
 	carryTries int
+	carryTo    string
 	// checkHold: started with a saved mandatory release while connected;
 	// Run / Start / Add wait for the first update check to confirm it (the
 	// owner may have rolled the release back meanwhile).
@@ -410,6 +411,7 @@ func (a *App) shutdown(context.Context) {
 	a.noteStates()
 	a.flushStates()
 	a.stopBase()
+	a.keepCarry()
 	a.store.Close()
 }
 
@@ -1290,8 +1292,15 @@ func isTimeout(err error) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
-// CheckUpdate returns the newer release, or nil when this is the latest.
-func (a *App) CheckUpdate() (*selfupdate.Release, error) { return a.checkUpdate(a.base) }
+// CheckUpdate returns the newer release, or nil when this is the latest. A
+// mandatory release found this way starts the automatic update.
+func (a *App) CheckUpdate() (*selfupdate.Release, error) {
+	rel, err := a.checkUpdate(a.base)
+	if err == nil {
+		a.afterCheck()
+	}
+	return rel, err
+}
 
 // checkUpdate is CheckUpdate that also ends when ctx does.
 func (a *App) checkUpdate(parent context.Context) (*selfupdate.Release, error) {
@@ -1437,7 +1446,7 @@ func (a *App) startUpdateChecks() {
 		t := time.NewTicker(a.updateEvery)
 		defer t.Stop()
 		for {
-			if _, err := a.CheckUpdate(); err != nil && a.base.Err() == nil {
+			if _, err := a.checkUpdate(a.base); err != nil && a.base.Err() == nil {
 				a.store.Logger().Info("app: update check failed", "err", err)
 			}
 			if a.base.Err() == nil {

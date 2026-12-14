@@ -41,6 +41,9 @@ type fakeRunner struct {
 	idleDone bool
 	atUpdate []string
 	entered  int
+	// waitCh, when set, keeps Wait blocked (a job in hand) until closed.
+	waitCh    chan struct{}
+	snapCalls int
 }
 
 func (r *fakeRunner) idleLocked() chan struct{} {
@@ -125,6 +128,7 @@ func (r *fakeRunner) Remove(uids ...string) {
 func (r *fakeRunner) Snapshot() []engine.AccountStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.snapCalls++
 	return append([]engine.AccountStatus(nil), r.snap...)
 }
 
@@ -142,7 +146,14 @@ func (r *fakeRunner) GlobalBlock() (string, time.Time) {
 	return r.block, time.Time{}
 }
 
-func (r *fakeRunner) Wait() {}
+func (r *fakeRunner) Wait() {
+	r.mu.Lock()
+	ch := r.waitCh
+	r.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
 
 func (r *fakeRunner) ClearBlock() {
 	r.mu.Lock()

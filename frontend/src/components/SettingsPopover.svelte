@@ -3,7 +3,7 @@
   // check and the app version.
   import type { Release } from '../lib/api';
   import { api, errText } from '../lib/api';
-  import { disconnect, openPopover, profile, running, update, version } from '../lib/store';
+  import { disconnect, openPopover, profile, running, update, updateState, version } from '../lib/store';
   import { confirmRequest } from '../lib/ui';
 
   let checking = false;
@@ -68,7 +68,9 @@
   </div>
   <button class="btn" on:click={askDisconnect}>Disconnect</button>
   <hr />
-  {#if release}
+  {#if $updateState}
+    <span>Updating to <b>{$updateState.version}</b>…</span>
+  {:else if release}
     <span>Version <b>{release.version}</b> is available.</span>
     <button class="btn pri" disabled={installing} on:click={install}>{installing ? 'Installing…' : `Update to ${release.version}`}</button>
   {:else}

@@ -6,13 +6,15 @@
   import { askRemove, copyText, recheck, startAccounts, stopAccounts } from '../lib/actions';
   import { isRunnable, openPopover } from '../lib/store';
   import type { PopState } from '../lib/ui';
+  import { updateLocked } from '../lib/update';
 
   export let a: AccountView;
   export let pop: PopState;
 
   $: broken = isProblem(a);
   // Accounts under review start by themselves once approved (Run all).
-  $: canStart = !broken && !a.active && a.state !== PENDING && isRunnable(a);
+  // Nothing starts while an update holds the accounts.
+  $: canStart = !broken && !a.active && a.state !== PENDING && isRunnable(a) && !$updateLocked;
 
   function close(): void {
     openPopover.set(null);

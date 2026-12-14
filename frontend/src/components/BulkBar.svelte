@@ -8,6 +8,7 @@
   import { PENDING } from '../lib/accounts';
   import { isRunnable, openPopover } from '../lib/store';
   import { togglePopover } from '../lib/ui';
+  import { updateLocked } from '../lib/update';
 
   /** Selected accounts in the order they are shown. */
   export let picked: AccountView[] = [];
@@ -23,10 +24,11 @@
   $: uids = picked.map((a) => a.uid);
   $: n = picked.length;
   // Under-review accounts are not started from here (their row shows ⏳).
-  $: startable = picked.filter((a) => !a.active && a.state !== PENDING && isRunnable(a)).map((a) => a.uid);
+  // Nothing starts while an update holds the accounts.
+  $: startable = $updateLocked ? [] : picked.filter((a) => !a.active && a.state !== PENDING && isRunnable(a)).map((a) => a.uid);
   $: stoppable = picked.filter((a) => a.active).map((a) => a.uid);
   $: startTitle =
-    startable.length > 0 ? '' : stoppable.length === n ? `All ${n} are already running` : 'None of these accounts can start';
+    startable.length > 0 ? '' : $updateLocked ? 'Updating' : stoppable.length === n ? `All ${n} are already running` : 'None of these accounts can start';
   $: openKey = $openPopover?.key;
 
   async function checkNow(): Promise<void> {

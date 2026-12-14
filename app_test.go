@@ -33,6 +33,69 @@ type fakeRunner struct {
 	listener func()
 	block    string
 	cleared  int
+	// Update mode: holdIdle keeps UpdateIdle open (a job in hand) until
+	// closeIdle; otherwise it closes as soon as update mode begins.
+	updating bool
+	holdIdle bool
+	idle     chan struct{}
+	idleDone bool
+	atUpdate []string
+	entered  int
+}
+
+func (r *fakeRunner) idleLocked() chan struct{} {
+	if r.idle == nil {
+		r.idle = make(chan struct{})
+	}
+	return r.idle
+}
+
+func (r *fakeRunner) EnterUpdateMode() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.entered++
+	if r.updating {
+		return
+	}
+	r.updating = true
+	r.atUpdate = nil
+	for _, s := range r.snap {
+		if active(s) {
+			r.atUpdate = append(r.atUpdate, s.UID)
+		}
+	}
+	if !r.holdIdle && !r.idleDone {
+		r.idleDone = true
+		close(r.idleLocked())
+	}
+}
+
+// closeIdle ends the job in hand of a holdIdle runner.
+func (r *fakeRunner) closeIdle() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.idleDone {
+		r.idleDone = true
+		close(r.idleLocked())
+	}
+}
+
+func (r *fakeRunner) Updating() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.updating
+}
+
+func (r *fakeRunner) UpdateIdle() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.idleLocked()
+}
+
+func (r *fakeRunner) RunningAtUpdate() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.atUpdate...)
 }
 
 func (r *fakeRunner) Start(uids ...string) {
@@ -780,7 +843,7 @@ func TestInstallUpdateStopsAccountsBeforeInstaller(t *testing.T) {
 	h.app.d.CheckUpdate = func(context.Context) (*selfupdate.Release, error) {
 		return &selfupdate.Release{Version: "0.2.0"}, nil
 	}
-	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release) (string, error) {
+	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release, func(int64, int64)) (string, error) {
 		order = append(order, fmt.Sprintf("download(stopAll=%d)", h.eng.stopAll))
 		return "setup.exe", nil
 	}
@@ -851,7 +914,9 @@ func TestInstallerFailureRestartsAccounts(t *testing.T) {
 	h.app.d.CheckUpdate = func(context.Context) (*selfupdate.Release, error) {
 		return &selfupdate.Release{Version: "0.2.0"}, nil
 	}
-	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release) (string, error) { return "setup.exe", nil }
+	h.app.d.DownloadUpdate = func(context.Context, *selfupdate.Release, func(int64, int64)) (string, error) {
+		return "setup.exe", nil
+	}
 	h.app.d.RunInstaller = func(string, string) error { return errors.New("blocked") }
 	if _, err := h.app.CheckUpdate(); err != nil {
 		t.Fatal(err)

@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -542,5 +545,689 @@ func TestRecheckUpdateHonoursContext(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("recheck ignored the cancelled context")
+	}
+}
+
+// ---- automatic update (mandatory) and resume after an update ----
+
+// fakeAfter is the update flow's clock: every wait is recorded and ends
+// only when the test fires it.
+type fakeAfter struct {
+	mu    sync.Mutex
+	waits []time.Duration
+	chans []chan time.Time
+}
+
+func (f *fakeAfter) After(d time.Duration) <-chan time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ch := make(chan time.Time, 1)
+	f.waits = append(f.waits, d)
+	f.chans = append(f.chans, ch)
+	return ch
+}
+
+func (f *fakeAfter) list() []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Duration(nil), f.waits...)
+}
+
+// fire ends wait number i.
+func (f *fakeAfter) fire(i int) {
+	f.mu.Lock()
+	ch := f.chans[i]
+	f.mu.Unlock()
+	ch <- time.Now()
+}
+
+// waitFor waits until the clock was asked for n waits.
+func (f *fakeAfter) waitFor(t *testing.T, n int) []time.Duration {
+	t.Helper()
+	waitUntil(t, fmt.Sprintf("%d waits", n), func() bool { return len(f.list()) >= n })
+	return f.list()
+}
+
+// updEnv is an app on a real data folder with fake update collaborators.
+type updEnv struct {
+	dir   string
+	store *vault.Store
+	app   *App
+	eng   *fakeRunner
+	ui    *fakeUI
+	clk   *fakeAfter
+
+	mu         sync.Mutex
+	manifest   *selfupdate.Release
+	dlErrs     []error // answers of successive downloads (nil = success)
+	downloads  int
+	installs   []string
+	installErr error
+	// resumeAtInstall is the saved resume record when the installer ran.
+	resumeAtInstall *vault.Resume
+}
+
+// seedDir saves a connected token and the accounts into a new data folder.
+func seedDir(t *testing.T, accs ...vault.Account) string {
+	t.Helper()
+	dir := t.TempDir()
+	store, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	set := vault.DefaultSettings()
+	set.APIToken = "l4l_test_token_0123456789"
+	set.DailyCap = 3
+	if err := store.SaveSettings(set); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveAccounts(accs); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// mandatoryManifest requires 0.1.2; a 0.1.1 tool must update.
+func mandatoryManifest() *selfupdate.Release { return manifestRel() }
+
+func newUpdEnv(t *testing.T, dir, ver string, eng *fakeRunner, saved *selfupdate.Release) *updEnv {
+	t.Helper()
+	store, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	if saved != nil { // the manifest an earlier run kept
+		raw, _ := json.Marshal(saved)
+		if err := store.SaveManifest(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &updEnv{dir: dir, store: store, eng: eng, ui: &fakeUI{}, clk: &fakeAfter{}, manifest: saved}
+	e.app = newApp(appDeps{
+		Store:     store,
+		Version:   ver,
+		NewAPI:    func(string) likeAPI { return &fakeAPI{} },
+		NewRunner: func(engine.Deps) runner { return eng },
+		WhoAmI:    (&whoami{}).fn,
+		UI:        e.ui,
+		FetchManifest: func(context.Context) (*selfupdate.Release, error) {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.manifest == nil {
+				return nil, errors.New("offline")
+			}
+			return e.manifest, nil
+		},
+		DownloadUpdate: func(_ context.Context, rel *selfupdate.Release, progress func(int64, int64)) (string, error) {
+			e.mu.Lock()
+			n := e.downloads
+			e.downloads++
+			var err error
+			if n < len(e.dlErrs) {
+				err = e.dlErrs[n]
+			}
+			e.mu.Unlock()
+			if err != nil {
+				return "", err
+			}
+			progress(50, 100)
+			progress(100, 100)
+			return "setup-" + rel.Version + ".exe", nil
+		},
+		RunInstaller: func(path, dir string) error {
+			rec, found, _ := store.LoadResume()
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if found {
+				e.resumeAtInstall = &rec
+			}
+			e.installs = append(e.installs, path+"@"+dir)
+			return e.installErr
+		},
+		InstallDir: func() (string, error) { return `C:\app`, nil },
+		After:      e.clk.After,
+	})
+	t.Cleanup(func() {
+		e.app.statusTh.stop()
+		e.app.persistTh.stop()
+		e.app.stopBase()
+	})
+	return e
+}
+
+func (e *updEnv) installCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.installs)
+}
+
+func (e *updEnv) downloadCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.downloads
+}
+
+func (u *fakeUI) quitCount() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.quits
+}
+
+func (r *fakeRunner) enteredCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.entered
+}
+
+func (e *updEnv) savedAtInstall() *vault.Resume {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.resumeAtInstall
+}
+
+// phases lists the updateState phases sent, repeats of a phase merged.
+func phases(u *fakeUI) []string {
+	var out []string
+	for _, ev := range u.named(eventUpdateState) {
+		s, ok := ev.(UpdateState)
+		if !ok {
+			out = append(out, "none")
+			continue
+		}
+		if len(out) == 0 || out[len(out)-1] != s.Phase {
+			out = append(out, s.Phase)
+		}
+	}
+	return out
+}
+
+func lastState(t *testing.T, u *fakeUI) UpdateState {
+	t.Helper()
+	ev := u.named(eventUpdateState)
+	if len(ev) == 0 {
+		t.Fatal("no updateState event")
+	}
+	s, ok := ev[len(ev)-1].(UpdateState)
+	if !ok {
+		t.Fatalf("last updateState %v", ev[len(ev)-1])
+	}
+	return s
+}
+
+func acc(uid string) vault.Account {
+	return vault.Account{UID: uid, Login: fb.LoginToken, Secret: tok(len(uid)), Enabled: true}
+}
+
+// A saved manifest that requires a newer tool: at startup no account
+// starts (not even the ones saved by an earlier update); the tool goes
+// finishing -> downloading -> installing, runs the installer once and quits.
+// The accounts to restart are carried over to the next start.
+func TestMandatoryAtStartNoAccountStarts(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Left by the update from 0.1.0 to this version.
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.0", ToVersion: "0.1.1", SavedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, mandatoryManifest())
+	e.app.startup(context.Background())
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	waitUntil(t, "quit", func() bool { return e.ui.quitCount() == 1 })
+	if got := e.eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("accounts started while a mandatory update is due: %v", got)
+	}
+	if got := strings.Join(phases(e.ui), ","); got != "finishing,downloading,installing" {
+		t.Fatalf("phases %s", got)
+	}
+	st := lastState(t, e.ui)
+	if st.Version != "0.1.2" || !st.Mandatory {
+		t.Fatalf("state %+v", st)
+	}
+	if e.eng.enteredCount() == 0 {
+		t.Error("engine not put in update mode")
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" || rec.FromVersion != "0.1.1" || rec.ToVersion != "0.1.2" {
+		t.Fatalf("resume record at install %+v", rec)
+	}
+	if err := e.app.RunAll(); !errors.Is(err, errUpdating) {
+		t.Errorf("RunAll while updating: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if e.installCount() != 1 {
+		t.Errorf("installer ran %d times", e.installCount())
+	}
+}
+
+// The 30-minute check (or the startup check) finds a mandatory release
+// while accounts run: Run / Start / Add are refused, the jobs in hand are
+// finished (UpdateIdle), every account is stopped, then the download is
+// retried at 1 then 2 minutes; Try again skips the 2-minute wait.
+func TestMandatoryFromCheckRetriesDownload(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"), acc("1003"))
+	eng := &fakeRunner{holdIdle: true}
+	eng.setSnap(
+		engine.AccountStatus{UID: "1001", State: engine.Running, CurrentKind: "like"},
+		engine.AccountStatus{UID: "1002", State: engine.Waiting},
+	)
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = mandatoryManifest()
+	e.dlErrs = []error{errors.New("offline"), errors.New("offline")}
+	e.app.startup(context.Background()) // startup check finds the mandatory release
+	waitUntil(t, "finishing", func() bool { return len(phases(e.ui)) > 0 })
+	if st := lastState(t, e.ui); st.Phase != phaseFinishing || st.InFlight != 1 || st.Version != "0.1.2" {
+		t.Fatalf("finishing state %+v", st)
+	}
+	if st := e.app.State(); st.UpdateState == nil || st.UpdateState.Phase != phaseFinishing {
+		t.Fatalf("State().UpdateState %+v", st.UpdateState)
+	}
+	// Locked while updating.
+	if err := e.app.RunAll(); !errors.Is(err, errUpdating) {
+		t.Errorf("RunAll: %v", err)
+	}
+	if err := e.app.StartAccounts([]string{"1003"}); !errors.Is(err, errUpdating) {
+		t.Errorf("StartAccounts: %v", err)
+	}
+	if _, err := e.app.AddImported(tok(7), "auto", nil, proxyModeLine, ""); !errors.Is(err, errUpdating) {
+		t.Errorf("AddImported: %v", err)
+	}
+	if got := e.eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("started %v", got)
+	}
+	// The job in hand is not cut: nothing is stopped or downloaded yet.
+	time.Sleep(30 * time.Millisecond)
+	e.eng.mu.Lock()
+	stopAll := e.eng.stopAll
+	e.eng.mu.Unlock()
+	if stopAll != 0 || e.downloadCount() != 0 {
+		t.Fatalf("stopAll %d downloads %d before the job in hand ended", stopAll, e.downloads)
+	}
+	e.eng.closeIdle()
+	// Download fails: retry in 1 min, then in 2 min.
+	waits := e.clk.waitFor(t, 2)
+	if waits[0] != updateDrainWait || waits[1] != time.Minute {
+		t.Fatalf("waits %v", waits)
+	}
+	e.eng.mu.Lock()
+	stopAll = e.eng.stopAll
+	e.eng.mu.Unlock()
+	if stopAll != 1 {
+		t.Errorf("stopAll %d after the jobs in hand ended", stopAll)
+	}
+	if st := lastState(t, e.ui); st.Phase != phaseRetrying || st.RetryInSec != 60 {
+		t.Fatalf("retry state %+v", st)
+	}
+	e.clk.fire(1)
+	waits = e.clk.waitFor(t, 3)
+	if waits[2] != 2*time.Minute {
+		t.Fatalf("second retry wait %v", waits[2])
+	}
+	if st := lastState(t, e.ui); st.Phase != phaseRetrying || st.RetryInSec != 120 {
+		t.Fatalf("retry state %+v", st)
+	}
+	if err := e.app.RetryUpdateNow(); err != nil { // Try again: no 2-minute wait
+		t.Fatal(err)
+	}
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	waitUntil(t, "quit", func() bool { return e.ui.quitCount() == 1 })
+	want := "finishing,downloading,retrying,downloading,retrying,downloading,installing"
+	if got := strings.Join(phases(e.ui), ","); got != want {
+		t.Fatalf("phases %s\nwant   %s", got, want)
+	}
+	pct := []int{}
+	for _, ev := range e.ui.named(eventUpdateState) {
+		if s, ok := ev.(UpdateState); ok && s.Phase == phaseDownloading {
+			pct = append(pct, s.Percent)
+		}
+	}
+	if fmt.Sprint(pct) != "[0 0 0 50 100]" {
+		t.Errorf("download percents %v", pct)
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001,1002" {
+		t.Fatalf("resume record %+v", rec)
+	}
+	if len(e.clk.list()) != 3 {
+		t.Errorf("waits %v", e.clk.list())
+	}
+	if err := e.app.RetryUpdateNow(); err == nil {
+		t.Error("RetryUpdateNow accepted while no retry is waiting")
+	}
+}
+
+// Retry delays: 1, 2, 5, 10 minutes, then every 10 minutes.
+func TestRetrySchedule(t *testing.T) {
+	want := []time.Duration{1, 2, 5, 10, 10, 10}
+	for i, w := range want {
+		if got := retryDelay(i); got != w*time.Minute {
+			t.Errorf("retry %d: %v, want %v", i, got, w*time.Minute)
+		}
+	}
+}
+
+// A job in hand is waited for at most updateDrainWait (the 10-minute report
+// deadline plus a margin), then the update goes on anyway.
+func TestMandatoryDrainWaitIsBounded(t *testing.T) {
+	if updateDrainWait <= 10*time.Minute || updateDrainWait > 15*time.Minute {
+		t.Fatalf("updateDrainWait %v", updateDrainWait)
+	}
+	dir := seedDir(t, acc("1001"))
+	eng := &fakeRunner{holdIdle: true}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running, CurrentKind: "like"})
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	e.app.startup(context.Background())
+	e.clk.waitFor(t, 1)
+	e.clk.fire(0) // the job in hand never ended
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+}
+
+// The engine entered update mode itself (like4likes answered
+// UPDATE_REQUIRED): the app starts the same flow. An account the farmer
+// stops while jobs finish is not started again after the update.
+func TestEngineUpdateModeStartsFlowAndStopDropsAccount(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	eng := &fakeRunner{holdIdle: true}
+	eng.setSnap(
+		engine.AccountStatus{UID: "1001", State: engine.Running, CurrentKind: "like"},
+		engine.AccountStatus{UID: "1002", State: engine.Waiting},
+	)
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	e.app.d.FetchManifest = func(context.Context) (*selfupdate.Release, error) { return mandatoryManifest(), nil }
+	eng.EnterUpdateMode() // as T2's UPDATE_REQUIRED path does
+	e.app.onEngineChange()
+	waitUntil(t, "finishing", func() bool { return len(phases(e.ui)) > 0 })
+	e.app.StopAccounts([]string{"1001"})
+	e.eng.closeIdle()
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1002" {
+		t.Fatalf("resume record %+v", rec)
+	}
+	e.app.onEngineChange() // more changes never start a second flow
+	time.Sleep(30 * time.Millisecond)
+	if e.installCount() != 1 {
+		t.Errorf("installs %d", e.installCount())
+	}
+}
+
+// After the update the new version starts exactly the saved accounts once
+// (after its first update check), then forgets them: a crash and restart
+// does not start them again.
+func TestResumeAfterMandatoryUpdate(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"), acc("1003"))
+	eng := &fakeRunner{}
+	eng.setSnap(
+		engine.AccountStatus{UID: "1001", State: engine.Running},
+		engine.AccountStatus{UID: "1003", State: engine.Paused},
+	)
+	old := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	old.app.startup(context.Background())
+	waitUntil(t, "installer", func() bool { return old.installCount() == 1 })
+	old.app.shutdown(context.Background())
+
+	eng2 := &fakeRunner{}
+	nw := newUpdEnv(t, dir, "0.1.2", eng2, nil)
+	nw.manifest = mandatoryManifest() // 0.1.2 is not below min_version 0.1.2
+	nw.app.startup(context.Background())
+	waitUntil(t, "restart", func() bool { return len(eng2.startedUIDs()) > 0 })
+	if got := strings.Join(eng2.startedUIDs(), ","); got != "1001,1003" {
+		t.Fatalf("restarted %q", got)
+	}
+	if _, found, _ := nw.store.LoadResume(); found {
+		t.Error("resume record kept")
+	}
+	if len(phases(nw.ui)) != 0 {
+		t.Errorf("update phases on the new version: %v", phases(nw.ui))
+	}
+	nw.app.shutdown(context.Background())
+
+	eng3 := &fakeRunner{}
+	again := newUpdEnv(t, dir, "0.1.2", eng3, nil)
+	again.manifest = mandatoryManifest()
+	again.app.startup(context.Background())
+	time.Sleep(80 * time.Millisecond)
+	if got := eng3.startedUIDs(); len(got) != 0 {
+		t.Fatalf("second start restarted %v", got)
+	}
+}
+
+// A record left by an update that did not apply (same version as the
+// running one), or an old one, still restarts its accounts once, and is
+// cleared. Without a connection it is dropped.
+func TestResumeRecordStaleOrNotApplied(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		rec       vault.Resume
+		connected bool
+		want      string
+	}{
+		{"same version", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.2", ToVersion: "0.1.3", SavedAt: time.Now()}, true, "1001"},
+		{"two days old", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now().Add(-48 * time.Hour)}, true, "1001"},
+		{"not connected", vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}, false, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := seedDir(t, acc("1001"), acc("1002"))
+			pre, err := vault.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := pre.SaveResume(c.rec); err != nil {
+				t.Fatal(err)
+			}
+			if !c.connected {
+				set, _ := pre.LoadSettings()
+				set.APIToken = ""
+				if err := pre.SaveSettings(set); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pre.Close()
+			eng := &fakeRunner{}
+			e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+			e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+			e.app.startup(context.Background())
+			if c.want != "" {
+				waitUntil(t, "restart", func() bool { return len(eng.startedUIDs()) > 0 })
+			} else {
+				time.Sleep(50 * time.Millisecond)
+			}
+			if got := strings.Join(eng.startedUIDs(), ","); got != c.want {
+				t.Fatalf("restarted %q, want %q", got, c.want)
+			}
+			if _, found, _ := e.store.LoadResume(); found {
+				t.Error("record not cleared")
+			}
+		})
+	}
+}
+
+// The same mandatory update already failed to apply once (the record comes
+// from this version and names the same target): the next try waits first,
+// so a broken install does not loop at full speed.
+func TestMandatoryNotAppliedWaitsBeforeTrying(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, mandatoryManifest())
+	e.app.startup(context.Background())
+	waits := e.clk.waitFor(t, 2)
+	if waits[1] != time.Minute {
+		t.Fatalf("waits %v", waits)
+	}
+	if e.installCount() != 0 || len(e.eng.startedUIDs()) != 0 {
+		t.Fatal("installed or started before the wait")
+	}
+	e.clk.fire(1)
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	if rec := e.savedAtInstall(); rec == nil || rec.Tries != 1 || strings.Join(rec.UIDs, ",") != "1001" {
+		t.Fatalf("record %+v", rec)
+	}
+}
+
+// A normal (not mandatory) newer release only sends "update": no automatic
+// update, nothing locked.
+func TestNormalReleaseOnlyOffersUpdate(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.app.startup(context.Background())
+	waitUntil(t, "update event", func() bool { return len(e.ui.named(eventUpdate)) == 1 })
+	time.Sleep(50 * time.Millisecond)
+	if len(e.ui.named(eventUpdateState)) != 0 || e.eng.enteredCount() != 0 || e.installCount() != 0 {
+		t.Fatalf("automatic update for a normal release: %v entered %d", phases(e.ui), e.eng.enteredCount())
+	}
+	if err := e.app.RunAll(); err != nil {
+		t.Fatalf("RunAll: %v", err)
+	}
+	if err := e.app.RetryUpdateNow(); err == nil {
+		t.Error("RetryUpdateNow without an update")
+	}
+}
+
+// "Update now" pressed while the saved manifest makes the update mandatory
+// goes through the automatic flow (one installer run).
+func TestInstallUpdateWhenMandatoryUsesFlow(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, mandatoryManifest())
+	if err := e.app.InstallUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	if err := e.app.InstallUpdate(); err == nil {
+		t.Error("second InstallUpdate accepted during the update")
+	}
+}
+
+// okWorker passes every login check; no job is ever performed.
+type okWorker struct{ uid string }
+
+func (w okWorker) WhoAmI(context.Context) (fb.Identity, error) { return fb.Identity{UID: w.uid}, nil }
+func (w okWorker) Perform(context.Context, string, string, string) fb.Result {
+	return fb.Result{Outcome: fb.Done}
+}
+
+// The owner's rule for every update ("Update now" here, on the real engine
+// and data folder): settings, today's totals, the daily limits already used
+// and the paused accounts are the same after the update, and the accounts
+// that were running start again by themselves, once.
+func TestUpdateNowKeepsProgressAndResumes(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"), acc("1003"))
+	day := time.Now().Format("2006-01-02")
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ { // 1002 used its daily limit of 3
+		if err := pre.AddEarning(day, "1002", 0.01, "done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pre.AddEarning(day, "1001", 0.02, "done"); err != nil {
+		t.Fatal(err)
+	}
+	pause := vault.Pause{Until: time.Now().Add(20 * time.Minute).Round(time.Second), Note: "Paused after 10 failed jobs in a row"}
+	if err := pre.SaveHolds(vault.Holds{Pauses: map[string]vault.Pause{"1001": pause}}); err != nil {
+		t.Fatal(err)
+	}
+	setBefore, _ := pre.LoadSettings()
+	pre.Close()
+
+	mk := func(ver string) (*App, *vault.Store, *fakeUI, *[]string) {
+		store, err := vault.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(store.Close)
+		ui := &fakeUI{}
+		var installs []string
+		a := newApp(appDeps{
+			Store:   store,
+			Version: ver,
+			NewAPI:  func(string) likeAPI { return &fakeAPI{} },
+			NewRunner: func(ed engine.Deps) runner {
+				ed.NewWorker = func(acc vault.Account) engine.Worker { return okWorker{acc.UID} }
+				return engine.NewRunner(ed)
+			},
+			UI: ui,
+			FetchManifest: func(context.Context) (*selfupdate.Release, error) {
+				return &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}, nil
+			},
+			DownloadUpdate: func(context.Context, *selfupdate.Release, func(int64, int64)) (string, error) {
+				return "setup.exe", nil
+			},
+			RunInstaller: func(path, dir string) error { installs = append(installs, path); return nil },
+			InstallDir:   func() (string, error) { return `C:\app`, nil },
+		})
+		t.Cleanup(func() { a.shutdown(context.Background()) })
+		return a, store, ui, &installs
+	}
+	stateOf := func(a *App, uid string) AccountView {
+		for _, v := range a.State().Accounts {
+			if v.UID == uid {
+				return v
+			}
+		}
+		t.Fatalf("no account %s", uid)
+		return AccountView{}
+	}
+	waitStates := func(a *App) {
+		waitUntil(t, "paused and limit states", func() bool {
+			return stateOf(a, "1001").State == engine.Paused && stateOf(a, "1002").Note == "Daily limit reached"
+		})
+	}
+
+	oldApp, _, oldUI, installs := mk("0.1.1")
+	if err := oldApp.StartAccounts([]string{"1001", "1002"}); err != nil {
+		t.Fatal(err)
+	}
+	waitStates(oldApp)
+	if rel, err := oldApp.CheckUpdate(); err != nil || rel == nil {
+		t.Fatalf("CheckUpdate %v %v", rel, err)
+	}
+	if err := oldApp.InstallUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(*installs) != 1 || oldUI.quitCount() != 1 {
+		t.Fatalf("installs %v quits %d", *installs, oldUI.quitCount())
+	}
+	if got := strings.Join(phases(oldUI), ","); got != "downloading,finishing,installing" {
+		t.Errorf("phases %s", got)
+	}
+	oldApp.shutdown(context.Background()) // Wails calls it on quit
+
+	newApp2, store2, _, _ := mk("0.1.2")
+	newApp2.startup(context.Background())
+	waitStates(newApp2)
+	if v := stateOf(newApp2, "1003"); v.Active {
+		t.Errorf("1003 was not running but started: %+v", v)
+	}
+	st := newApp2.State()
+	if st.Today.Done != 4 || st.Today.JobsByUID["1002"] != 3 || st.Today.JobsByUID["1001"] != 1 {
+		t.Errorf("today %+v", st.Today)
+	}
+	if v := stateOf(newApp2, "1002"); v.JobsToday != 3 {
+		t.Errorf("1002 jobs today %d", v.JobsToday)
+	}
+	h, _ := store2.LoadHolds()
+	if p := h.Pauses["1001"]; !p.Until.Equal(pause.Until) || p.Note != pause.Note {
+		t.Errorf("pause %+v, want %+v", p, pause)
+	}
+	if v := stateOf(newApp2, "1001"); v.Note != pause.Note {
+		t.Errorf("1001 note %q", v.Note)
+	}
+	if set, _ := store2.LoadSettings(); !reflect.DeepEqual(set, setBefore) {
+		t.Errorf("settings %+v, want %+v", set, setBefore)
+	}
+	if _, found, _ := store2.LoadResume(); found {
+		t.Error("resume record kept")
 	}
 }

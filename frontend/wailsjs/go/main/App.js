@@ -58,6 +58,10 @@ export function RemoveAccounts(arg1) {
   return window['go']['main']['App']['RemoveAccounts'](arg1);
 }
 
+export function RetryUpdateNow() {
+  return window['go']['main']['App']['RetryUpdateNow']();
+}
+
 export function RunAll() {
   return window['go']['main']['App']['RunAll']();
 }

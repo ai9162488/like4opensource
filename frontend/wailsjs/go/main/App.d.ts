@@ -34,6 +34,8 @@ export function RecheckAccounts(arg1:Array<string>):Promise<void>;
 
 export function RemoveAccounts(arg1:Array<string>):Promise<void>;
 
+export function RetryUpdateNow():Promise<void>;
+
 export function RunAll():Promise<void>;
 
 export function SaveSettings(arg1:vault.Settings):Promise<void>;

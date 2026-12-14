@@ -352,8 +352,11 @@ func (a *App) PreviewImport(text, format string, custom []string, proxyMode stri
 }
 
 // AddImported saves the new accounts from the pasted lines and sends their
-// ids to like4likes for review.
+// ids to like4likes for review. Refused while the tool updates.
 func (a *App) AddImported(text, format string, custom []string, proxyMode, proxyList string) (AddSummary, error) {
+	if err := a.runLocked(); err != nil {
+		return AddSummary{}, err
+	}
 	items, err := a.planImport(text, format, custom, proxyMode, proxyList)
 	if err != nil {
 		return AddSummary{}, err

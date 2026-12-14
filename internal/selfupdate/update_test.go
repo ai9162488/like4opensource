@@ -345,3 +345,28 @@ func TestGenerationForIgnoresBadNames(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestDownloadReportsProgress(t *testing.T) {
+	payload := []byte(strings.Repeat("x", 100000))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprint(len(payload)))
+		w.Write(payload)
+	}))
+	defer srv.Close()
+	rel := &Release{Version: "1.2.0", URL: srv.URL + "/Setup-1.2.0.exe", SHA256: sum(payload)}
+	var last, total int64
+	calls := 0
+	_, err := DownloadProgress(context.Background(), rel, t.TempDir(), func(done, size int64) {
+		if done < last {
+			t.Errorf("progress went back: %d after %d", done, last)
+		}
+		last, total = done, size
+		calls++
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls == 0 || last != int64(len(payload)) || total != int64(len(payload)) {
+		t.Fatalf("calls %d last %d total %d", calls, last, total)
+	}
+}

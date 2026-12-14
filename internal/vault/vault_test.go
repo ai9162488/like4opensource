@@ -243,3 +243,35 @@ func TestManifestRoundTrip(t *testing.T) {
 		t.Fatalf("got %q %v", got, err)
 	}
 }
+
+func TestResumeRoundTripAndClear(t *testing.T) {
+	s := open(t)
+	if _, found, err := s.LoadResume(); err != nil || found {
+		t.Fatalf("empty store: found=%v err=%v", found, err)
+	}
+	at := time.Date(2026, 12, 14, 9, 30, 0, 0, time.UTC)
+	in := Resume{UIDs: []string{"1001", "1002"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: at, Tries: 1}
+	if err := s.SaveResume(in); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := s.LoadResume()
+	if err != nil || !found || !reflect.DeepEqual(got, in) {
+		t.Fatalf("got %+v found=%v err=%v", got, found, err)
+	}
+	if err := s.ClearResume(); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := s.LoadResume(); err != nil || found {
+		t.Fatalf("after clear: found=%v err=%v", found, err)
+	}
+	if err := s.ClearResume(); err != nil { // nothing to clear is fine
+		t.Fatalf("second clear: %v", err)
+	}
+	// A corrupt record is set aside and reads as none.
+	if err := os.WriteFile(filepath.Join(s.dir, "resume.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := s.LoadResume(); err != nil || found {
+		t.Fatalf("corrupt: found=%v err=%v", found, err)
+	}
+}

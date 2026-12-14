@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -72,6 +70,13 @@ type runner interface {
 	// ClearBlock forgets a DENIED / ACCOUNT_LOCKED stop (a new token).
 	ClearBlock()
 	Wait()
+	// Update mode: no account fetches again; jobs in hand finish and are
+	// reported, then UpdateIdle closes. RunningAtUpdate lists the accounts
+	// whose loops were alive when it began.
+	EnterUpdateMode()
+	Updating() bool
+	UpdateIdle() <-chan struct{}
+	RunningAtUpdate() []string
 }
 
 // ui is the window and event side of the Wails runtime, behind an interface
@@ -116,13 +121,17 @@ type appDeps struct {
 	CheckUpdate   func(ctx context.Context) (*selfupdate.Release, error)
 	FetchManifest func(ctx context.Context) (*selfupdate.Release, error)
 	// Version is the running tool version ("" = the build version).
-	Version        string
-	DownloadUpdate func(ctx context.Context, rel *selfupdate.Release) (string, error)
+	Version string
+	// DownloadUpdate downloads and verifies the installer, calling progress
+	// with the bytes received and the size (-1 when unknown).
+	DownloadUpdate func(ctx context.Context, rel *selfupdate.Release, progress func(done, total int64)) (string, error)
 	// RunInstaller starts the downloaded installer silently into dir.
 	RunInstaller func(path, dir string) error
 	// InstallDir is the folder of the running app (where updates go).
 	InstallDir func() (string, error)
 	Now        func() time.Time
+	// After is the clock of the update waits (time.After by default).
+	After func(time.Duration) <-chan time.Time
 	// UI is used as is when set; otherwise the Wails runtime once started.
 	UI ui
 }
@@ -143,6 +152,9 @@ type UIState struct {
 	Refused bool `json:"refused"`
 	// Update is the newer release found by the update check (nil when none).
 	Update *selfupdate.Release `json:"update"`
+	// UpdateState is the update under way (nil when none); also sent as the
+	// "updateState" event.
+	UpdateState *UpdateState `json:"updateState"`
 }
 
 // GlobalView is the payload of the "global" event.
@@ -242,6 +254,21 @@ type App struct {
 	// tests can shorten it); updStarted keeps that check to one loop.
 	updateEvery time.Duration
 	updStarted  atomic.Bool
+
+	// Update under way (app_update.go). flowMu guards the fields below.
+	flowMu   sync.Mutex
+	flow     *updateFlow
+	updState *UpdateState
+	retryAt  time.Time
+	// carry: accounts saved by the last update, not started yet;
+	// carryTries: installs of it that did not apply.
+	carry      []string
+	carryTries int
+	// retryNow is Try again during a retry wait.
+	retryNow chan struct{}
+	// drainWait bounds the wait for jobs in hand (a field so tests can
+	// shorten it).
+	drainWait time.Duration
 }
 
 // NewApp opens the data directory and builds the app with real collaborators.
@@ -292,6 +319,9 @@ func newApp(d appDeps) *App {
 	if d.InstallDir == nil {
 		d.InstallDir = exeDir
 	}
+	if d.After == nil {
+		d.After = time.After
+	}
 	a = &App{
 		d:     d,
 		store: d.Store,
@@ -303,6 +333,8 @@ func newApp(d appDeps) *App {
 
 		profileEvery: profileEvery,
 		updateEvery:  updateEvery,
+		retryNow:     make(chan struct{}, 1),
+		drainWait:    updateDrainWait,
 	}
 	a.base, a.stopBase = context.WithCancel(context.Background())
 	a.loadManifest()
@@ -346,6 +378,11 @@ func (a *App) startup(ctx context.Context) {
 	a.profMu.Lock()
 	connected := a.connected
 	a.profMu.Unlock()
+	a.loadResume(connected)
+	// The saved manifest already requires a newer tool: update, start nothing.
+	if a.mandatory() {
+		a.startMandatory()
+	}
 	if connected {
 		a.startProfileRefresh(true)
 		a.startUpdateChecks()
@@ -554,6 +591,7 @@ func (a *App) Connect(token string) (l4l.Profile, error) {
 // still reported with the old token.
 func (a *App) Disconnect() {
 	a.eng.StopAll()
+	a.noteStopped(nil)
 	a.profMu.Lock()
 	a.connected, a.refused, a.profile = false, false, l4l.Profile{}
 	a.gen++
@@ -703,7 +741,7 @@ func (a *App) State() UIState {
 		Version: version, Connected: connected, Profile: p, Settings: set,
 		Accounts: views, Today: today, Running: running,
 		GlobalBlock: code, BlockUntil: until, Feed: ev,
-		Refused: refused, Update: rel,
+		Refused: refused, Update: rel, UpdateState: a.currentUpdState(),
 	}
 }
 
@@ -720,6 +758,11 @@ func maskToken(t string) string {
 func (a *App) onEngineChange() {
 	a.noteStates()
 	a.statusTh.kick()
+	// like4likes refused this tool (UPDATE_REQUIRED): update by itself.
+	if a.eng.Updating() {
+		a.startMandatory()
+	}
+	a.refreshFinishing()
 }
 
 // emitStatus sends the full account list and, when it changed, the global view.
@@ -1006,31 +1049,42 @@ func (a *App) rememberLocked(accs []vault.Account) {
 
 // RunAll starts every enabled account that has no problem state. Accounts
 // with an expired login, a failed proxy or not accepted by like4likes wait
-// until the user fixes them.
-func (a *App) RunAll() {
+// until the user fixes them. Refused while the tool updates.
+func (a *App) RunAll() error {
+	if err := a.runLocked(); err != nil {
+		return err
+	}
 	if !a.isConnected() {
-		return
+		return nil
 	}
 	a.acctMu.Lock()
 	a.noteStatesLocked()
 	a.eng.Start(a.runnableLocked(nil)...)
 	a.acctMu.Unlock()
+	return nil
 }
 
-// StopAll stops every account.
-func (a *App) StopAll() { a.eng.StopAll() }
+// StopAll stops every account (during an update: none starts again after it).
+func (a *App) StopAll() {
+	a.eng.StopAll()
+	a.noteStopped(nil)
+}
 
 // StartAccounts starts the given accounts (also while Run all is off).
 // Accounts with a problem state are left alone: they start from their fix
-// (UpdateSecret / SetProxy).
-func (a *App) StartAccounts(uids []string) {
+// (UpdateSecret / SetProxy). Refused while the tool updates.
+func (a *App) StartAccounts(uids []string) error {
+	if err := a.runLocked(); err != nil {
+		return err
+	}
 	if !a.isConnected() {
-		return
+		return nil
 	}
 	a.acctMu.Lock()
 	a.noteStatesLocked()
 	a.eng.Start(a.runnableLocked(uids)...)
 	a.acctMu.Unlock()
+	return nil
 }
 
 // runnableLocked keeps the accounts that may start: enabled, with a real id
@@ -1058,7 +1112,11 @@ func (a *App) runnableLocked(uids []string) []string {
 }
 
 // StopAccounts stops the given accounts; a job in hand is finished first.
-func (a *App) StopAccounts(uids []string) { a.eng.Stop(uids...) }
+// During an update they are not started again after it.
+func (a *App) StopAccounts(uids []string) {
+	a.eng.Stop(uids...)
+	a.noteStopped(uids)
+}
 
 // RemoveAccounts stops the accounts and deletes them from this computer.
 func (a *App) RemoveAccounts(uids []string) {
@@ -1066,6 +1124,7 @@ func (a *App) RemoveAccounts(uids []string) {
 	for _, u := range uids {
 		drop[u] = true
 	}
+	a.noteStopped(uids)
 	a.acctMu.Lock()
 	defer a.acctMu.Unlock()
 	a.eng.Remove(uids...)
@@ -1356,7 +1415,8 @@ func (a *App) setRelease(rel *selfupdate.Release) {
 
 // startUpdateChecks checks for a newer release now and every 30 minutes until
 // exit. It runs once per app (later calls do nothing); failures are only
-// logged.
+// logged. After each check a mandatory release starts the automatic update
+// (afterCheck).
 func (a *App) startUpdateChecks() {
 	if !a.updStarted.CompareAndSwap(false, true) {
 		return
@@ -1368,6 +1428,9 @@ func (a *App) startUpdateChecks() {
 			if _, err := a.CheckUpdate(); err != nil && a.base.Err() == nil {
 				a.store.Logger().Info("app: update check failed", "err", err)
 			}
+			if a.base.Err() == nil {
+				a.afterCheck()
+			}
 			select {
 			case <-a.base.Done():
 				return
@@ -1375,63 +1438,6 @@ func (a *App) startUpdateChecks() {
 			}
 		}
 	}()
-}
-
-// InstallUpdate downloads the release found by CheckUpdate and verifies
-// it, stops every account (a job in hand is finished and reported, at most
-// 45 s), starts the installer into the app's folder and quits. The
-// installer waits until the app has exited, then starts the new version.
-func (a *App) InstallUpdate() error {
-	a.updMu.Lock()
-	rel := a.release
-	a.updMu.Unlock()
-	if rel == nil {
-		return errors.New("No update to install. Check for updates first.")
-	}
-	dir, err := a.d.InstallDir()
-	if err != nil {
-		return errors.New("Could not find the app folder for the update.")
-	}
-	ctx, cancel := context.WithTimeout(a.base, installTimeout)
-	defer cancel()
-	path, err := a.d.DownloadUpdate(ctx, rel)
-	if err != nil {
-		return err
-	}
-	var wasLive []string
-	for uid := range a.liveSet() {
-		wasLive = append(wasLive, uid)
-	}
-	a.drain()
-	if err := a.d.RunInstaller(path, dir); err != nil {
-		// No update after all: carry on where the user was.
-		if len(wasLive) > 0 && a.isConnected() {
-			a.eng.Start(wasLive...)
-		}
-		return err
-	}
-	a.QuitNow()
-	return nil
-}
-
-// exeDir is the folder of the running executable.
-func exeDir() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = real
-	}
-	return filepath.Dir(exe), nil
-}
-
-func downloadUpdate(ctx context.Context, rel *selfupdate.Release) (string, error) {
-	dir := filepath.Join(os.TempDir(), "Like4LikesTool-update")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	return selfupdate.Download(ctx, rel, dir)
 }
 
 // Minimise minimises the window.

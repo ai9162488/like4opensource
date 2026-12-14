@@ -1536,3 +1536,56 @@ func TestUpdateRequiredTwoAccountsOneRecheck(t *testing.T) {
 		t.Fatalf("recheck calls = %d, updating = %v, want 1 and false", rc.count(), e.r.Updating())
 	}
 }
+
+// The app found a mandatory update itself (startup or the 30-minute check):
+// EnterUpdateMode works like an UPDATE_REQUIRED answer. No fetch after it,
+// the job in hand is finished and reported, UpdateIdle closes after that.
+func TestEnterUpdateModeFromApp(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken), acct("B", fb.LoginToken))
+	e.script("A", task("job1", "like", "111", 1000))
+	e.api.mu.Lock()
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		return nil, &l4l.APIError{Code: l4l.CodeEmpty}
+	}
+	e.api.mu.Unlock()
+	inPerform := make(chan struct{})
+	release := make(chan struct{})
+	e.perform = func(ctx context.Context, uid, kind, obj string) fb.Result {
+		close(inPerform)
+		<-release
+		return fb.Result{Outcome: fb.Done}
+	}
+	e.r.Start("A", "B")
+	<-inPerform
+	waitFor(t, "B fetching", func() bool { return len(e.api.fetchesFor("B")) > 0 })
+	e.r.EnterUpdateMode()
+	e.r.EnterUpdateMode() // twice is harmless
+	if !e.r.Updating() {
+		t.Fatal("not in update mode")
+	}
+	if got := e.r.RunningAtUpdate(); !reflect.DeepEqual(got, []string{"A", "B"}) {
+		t.Fatalf("RunningAtUpdate = %v", got)
+	}
+	if closed(e.r.UpdateIdle()) {
+		t.Fatal("UpdateIdle closed while a job is in hand")
+	}
+	close(release)
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateIdle never closed")
+	}
+	if got := e.api.reportList(); len(got) != 1 || got[0].job != "job1" {
+		t.Fatalf("reports %+v", got)
+	}
+	e.waitIdle()
+	nB := len(e.api.fetchesFor("B"))
+	if n := len(e.api.fetchesFor("A")); n != 1 {
+		t.Fatalf("A fetched %d times", n)
+	}
+	e.r.Start("A", "B")
+	e.waitIdle()
+	if len(e.api.fetchesFor("A")) != 1 || len(e.api.fetchesFor("B")) != nB {
+		t.Fatal("fetch after update mode")
+	}
+}

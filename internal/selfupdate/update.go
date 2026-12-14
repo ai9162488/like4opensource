@@ -264,6 +264,13 @@ func fileName(u *url.URL, version string) string {
 // Download streams the installer into dir, verifies its SHA-256 and returns
 // the final path. The partial file is removed on any failure.
 func Download(ctx context.Context, rel *Release, dir string) (string, error) {
+	return DownloadProgress(ctx, rel, dir, nil)
+}
+
+// DownloadProgress is Download that also calls progress (when not nil) with
+// the bytes received so far and the size the server announced (-1 when
+// unknown), from the downloading goroutine.
+func DownloadProgress(ctx context.Context, rel *Release, dir string, progress func(done, total int64)) (string, error) {
 	if rel == nil {
 		return "", errors.New("selfupdate: nil release")
 	}
@@ -315,7 +322,11 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 		}
 	}()
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxDownload+1))
+	var w io.Writer = io.MultiWriter(f, h)
+	if progress != nil {
+		w = &progressWriter{w: w, total: resp.ContentLength, fn: progress}
+	}
+	n, err := io.Copy(w, io.LimitReader(resp.Body, maxDownload+1))
 	if err != nil {
 		return "", err
 	}
@@ -333,6 +344,21 @@ func Download(ctx context.Context, rel *Release, dir string) (string, error) {
 	}
 	ok = true
 	return final, nil
+}
+
+// progressWriter passes writes on and reports the running byte count.
+type progressWriter struct {
+	w     io.Writer
+	done  int64
+	total int64
+	fn    func(done, total int64)
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.done += int64(n)
+	p.fn(p.done, p.total)
+	return n, err
 }
 
 // InstallerArgs are the installer's arguments: silent, into dir. NSIS

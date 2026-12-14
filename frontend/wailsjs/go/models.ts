@@ -221,6 +221,28 @@ export namespace main {
 		}
 	}
 	
+	export class UpdateState {
+	    phase: string;
+	    version: string;
+	    mandatory: boolean;
+	    inFlight: number;
+	    percent: number;
+	    retryInSec: number;
+	
+	    static createFrom(source: any = {}) {
+	        return new UpdateState(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.phase = source["phase"];
+	        this.version = source["version"];
+	        this.mandatory = source["mandatory"];
+	        this.inFlight = source["inFlight"];
+	        this.percent = source["percent"];
+	        this.retryInSec = source["retryInSec"];
+	    }
+	}
 	export class UIState {
 	    version: string;
 	    connected: boolean;
@@ -235,6 +257,7 @@ export namespace main {
 	    feed: feed.Event[];
 	    refused: boolean;
 	    update?: selfupdate.Release;
+	    updateState?: UpdateState;
 	
 	    static createFrom(source: any = {}) {
 	        return new UIState(source);
@@ -254,6 +277,7 @@ export namespace main {
 	        this.feed = this.convertValues(source["feed"], feed.Event);
 	        this.refused = source["refused"];
 	        this.update = this.convertValues(source["update"], selfupdate.Release);
+	        this.updateState = this.convertValues(source["updateState"], UpdateState);
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -300,11 +324,27 @@ export namespace netx {
 
 export namespace selfupdate {
 	
+	export class Generation {
+	    name: string;
+	    from: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new Generation(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.name = source["name"];
+	        this.from = source["from"];
+	    }
+	}
 	export class Release {
 	    version: string;
 	    url: string;
 	    sha256: string;
 	    notes: string;
+	    min_version: string;
+	    generations: Generation[];
 	
 	    static createFrom(source: any = {}) {
 	        return new Release(source);
@@ -316,7 +356,27 @@ export namespace selfupdate {
 	        this.url = source["url"];
 	        this.sha256 = source["sha256"];
 	        this.notes = source["notes"];
+	        this.min_version = source["min_version"];
+	        this.generations = this.convertValues(source["generations"], Generation);
 	    }
+	
+		convertValues(a: any, classs: any, asMap: boolean = false): any {
+		    if (!a) {
+		        return a;
+		    }
+		    if (a.slice && a.map) {
+		        return (a as any[]).map(elem => this.convertValues(elem, classs));
+		    } else if ("object" === typeof a) {
+		        if (asMap) {
+		            for (const key of Object.keys(a)) {
+		                a[key] = new classs(a[key]);
+		            }
+		            return a;
+		        }
+		        return new classs(a);
+		    }
+		    return a;
+		}
 	}
 
 }

@@ -124,6 +124,36 @@ func (s *Store) SaveManifest(m json.RawMessage) error {
 	return s.writeJSON("manifest.json", m)
 }
 
+// LoadResume returns the saved resume record; found is false when there is
+// none (or it was corrupt).
+func (s *Store) LoadResume() (r Resume, found bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found, err = s.readJSON("resume.json", &r)
+	if err != nil || !found {
+		return Resume{}, false, err
+	}
+	return r, true, nil
+}
+
+// SaveResume writes the resume record atomically.
+func (s *Store) SaveResume(r Resume) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeJSON("resume.json", r)
+}
+
+// ClearResume deletes the resume record (no record is not an error).
+func (s *Store) ClearResume() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(filepath.Join(s.dir, "resume.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // LoadAccounts returns the saved accounts (empty when none or corrupt).
 func (s *Store) LoadAccounts() ([]Account, error) {
 	s.mu.Lock()

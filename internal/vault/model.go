@@ -70,6 +70,19 @@ type Holds struct {
 	Pauses map[string]Pause `json:"pauses"`
 }
 
+// Resume is written right before an update's installer runs: the accounts
+// that were running, started again once by the next start of the tool.
+type Resume struct {
+	UIDs []string `json:"uids"`
+	// FromVersion ran the installer; ToVersion is the version installed.
+	FromVersion string    `json:"fromVersion"`
+	ToVersion   string    `json:"toVersion"`
+	SavedAt     time.Time `json:"savedAt"`
+	// Tries counts earlier installs of this update that did not apply (the
+	// tool came back on FromVersion).
+	Tries int `json:"tries"`
+}
+
 // Pause keeps an account from fetching tasks until Until.
 type Pause struct {
 	Until time.Time `json:"until"`

@@ -480,6 +480,12 @@ func (r *Runner) RunningAtUpdate() []string {
 	return append([]string(nil), r.atUpdate...)
 }
 
+// EnterUpdateMode is update mode started by the app (it found a mandatory
+// update itself, at startup or in its periodic check). Same effect as an
+// UPDATE_REQUIRED answer: no account fetches again, jobs in hand finish and
+// are reported, then UpdateIdle closes. Calling it again does nothing.
+func (r *Runner) EnterUpdateMode() { r.enterUpdateMode() }
+
 // enterUpdateMode stops all fetching for good (until the app restarts).
 // Loops still working finish their cycle, then end.
 func (r *Runner) enterUpdateMode() {

@@ -264,6 +264,10 @@ type App struct {
 	// carryTries: installs of it that did not apply.
 	carry      []string
 	carryTries int
+	// checkHold: started with a saved mandatory release while connected;
+	// Run / Start / Add wait for the first update check to confirm it (the
+	// owner may have rolled the release back meanwhile).
+	checkHold bool
 	// retryNow is Try again during a retry wait.
 	retryNow chan struct{}
 	// drainWait bounds the wait for jobs in hand (a field so tests can
@@ -379,9 +383,17 @@ func (a *App) startup(ctx context.Context) {
 	connected := a.connected
 	a.profMu.Unlock()
 	a.loadResume(connected)
-	// The saved manifest already requires a newer tool: update, start nothing.
+	// The saved manifest already requires a newer tool: start nothing. Online
+	// the first update check confirms it (afterCheck, falling back to the
+	// saved manifest when the check fails); offline update straight away.
 	if a.mandatory() {
-		a.startMandatory()
+		if connected {
+			a.flowMu.Lock()
+			a.checkHold = true
+			a.flowMu.Unlock()
+		} else {
+			a.startMandatory()
+		}
 	}
 	if connected {
 		a.startProfileRefresh(true)

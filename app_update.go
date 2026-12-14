@@ -61,6 +61,15 @@ type updateFlow struct {
 	// Accounts the farmer stopped during the update: not started again.
 	dropped    map[string]bool
 	droppedAll bool
+	// Mandatory update: the accounts to start again (before dropped is
+	// applied), kept in the resume record from the moment they are known,
+	// so closing the tool (or installing by hand) never loses them.
+	restart  []string
+	recorded bool
+	toVer    string
+	tries    int
+	// installerRan: the record was written for the installer run.
+	installerRan bool
 }
 
 var (
@@ -83,14 +92,23 @@ func retryDelay(n int) time.Duration {
 	return 10 * time.Minute
 }
 
-// runLocked returns errUpdating while an update holds the accounts.
+// runLocked returns errUpdating while an update holds the accounts (or
+// the first update check decides whether the saved mandatory release still
+// applies).
 func (a *App) runLocked() error {
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
-	if a.flow != nil && a.flow.locked {
+	if a.checkHold || (a.flow != nil && a.flow.locked) {
 		return errUpdating
 	}
 	return nil
+}
+
+// releaseCheckHold ends the hold of a start with a saved mandatory release.
+func (a *App) releaseCheckHold() {
+	a.flowMu.Lock()
+	a.checkHold = false
+	a.flowMu.Unlock()
 }
 
 // noteStopped records accounts the farmer stopped (nil = all) while an
@@ -104,10 +122,38 @@ func (a *App) noteStopped(uids []string) {
 	}
 	if uids == nil {
 		f.droppedAll = true
-		return
+	} else {
+		for _, u := range uids {
+			f.dropped[u] = true
+		}
 	}
+	if f.recorded {
+		a.saveRecordLocked()
+	}
+}
+
+// filter is uids once each, without the ones the farmer stopped.
+func (f *updateFlow) filter(uids []string) []string {
+	out := []string{}
+	seen := map[string]bool{}
 	for _, u := range uids {
-		f.dropped[u] = true
+		if seen[u] || f.droppedAll || f.dropped[u] {
+			continue
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	return out
+}
+
+// saveRecordLocked writes the resume record of the mandatory update from
+// the flow (flowMu held, so a late Stop never overwrites a newer record).
+func (a *App) saveRecordLocked() {
+	f := a.flow
+	rec := vault.Resume{UIDs: f.filter(f.restart), FromVersion: a.d.Version, ToVersion: f.toVer,
+		SavedAt: a.d.Now(), Tries: f.tries, InstallerRan: f.installerRan}
+	if err := a.store.SaveResume(rec); err != nil {
+		a.store.Logger().Warn("app: save resume record", "err", err)
 	}
 }
 
@@ -115,17 +161,10 @@ func (a *App) noteStopped(uids []string) {
 func (a *App) keepRestart(uids []string) []string {
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
-	f := a.flow
-	out := []string{}
-	seen := map[string]bool{}
-	for _, u := range uids {
-		if seen[u] || (f != nil && (f.droppedAll || f.dropped[u])) {
-			continue
-		}
-		seen[u] = true
-		out = append(out, u)
+	if a.flow == nil {
+		return (&updateFlow{}).filter(uids)
 	}
-	return out
+	return a.flow.filter(uids)
 }
 
 // setUpdState keeps the update state for State() and sends it. retryAt is
@@ -238,10 +277,10 @@ func (a *App) loadResume(connected bool) {
 		log.Info("app: not connected, accounts from the update not started", "accounts", len(rec.UIDs))
 		return
 	}
-	tries := 0
-	if rec.FromVersion == a.d.Version {
+	tries := rec.Tries
+	if rec.InstallerRan && rec.FromVersion == a.d.Version {
 		// The installer ran but this is still the old version.
-		tries = rec.Tries + 1
+		tries++
 		log.Warn("app: the update did not apply", "version", a.d.Version, "to", rec.ToVersion, "tries", tries)
 	}
 	if age := a.d.Now().Sub(rec.SavedAt); age > time.Hour {
@@ -279,11 +318,14 @@ func (a *App) resumeAccounts() {
 // afterCheck runs after each update check: a mandatory release starts the
 // automatic update; otherwise the accounts of the last update start (the
 // first time only), so they never start just before a mandatory update.
+// A failed check leaves the saved manifest, so offline it still decides.
 func (a *App) afterCheck() {
 	if a.mandatory() {
-		a.startMandatory()
+		a.startMandatory() // locks before the startup hold ends
+		a.releaseCheckHold()
 		return
 	}
+	a.releaseCheckHold()
 	a.resumeAccounts()
 }
 
@@ -304,9 +346,9 @@ func (a *App) startMandatory() bool {
 		a.flowMu.Unlock()
 		return false
 	}
-	a.flow = &updateFlow{mandatory: true, locked: true, dropped: map[string]bool{}}
 	carry, tries := a.carry, a.carryTries
 	a.carry, a.carryTries = nil, 0
+	a.flow = &updateFlow{mandatory: true, locked: true, dropped: map[string]bool{}, tries: tries}
 	a.flowMu.Unlock()
 	go a.runMandatory(carry, tries)
 	return true
@@ -319,7 +361,12 @@ func (a *App) runMandatory(carry []string, tries int) {
 	log := a.store.Logger()
 	a.eng.EnterUpdateMode()
 	restart := append(append([]string(nil), carry...), a.eng.RunningAtUpdate()...)
-	log.Warn("app: mandatory update", "to", a.targetVersion(), "accounts", len(restart))
+	toVer := a.targetVersion()
+	log.Warn("app: mandatory update", "to", toVer, "accounts", len(restart))
+	a.flowMu.Lock()
+	a.flow.restart, a.flow.toVer, a.flow.recorded = restart, toVer, true
+	a.saveRecordLocked()
+	a.flowMu.Unlock()
 	a.setUpdState(UpdateState{Phase: phaseFinishing, Version: a.targetVersion(), Mandatory: true, InFlight: a.inFlight()}, time.Time{})
 	select {
 	case <-a.eng.UpdateIdle():
@@ -335,7 +382,7 @@ func (a *App) runMandatory(carry []string, tries int) {
 		if fails > 0 && !a.waitRetry(retryDelay(fails-1)) {
 			return
 		}
-		err := a.tryMandatory(restart, tries)
+		err := a.tryMandatory()
 		if err == nil || a.base.Err() != nil {
 			return
 		}
@@ -361,7 +408,7 @@ func (a *App) waitRetry(d time.Duration) bool {
 }
 
 // tryMandatory downloads and installs once; nil means the app is quitting.
-func (a *App) tryMandatory(restart []string, tries int) error {
+func (a *App) tryMandatory() error {
 	rel := a.target()
 	if rel == nil {
 		return errNoNewerRelease
@@ -374,7 +421,7 @@ func (a *App) tryMandatory(restart []string, tries int) error {
 	if err != nil {
 		return err
 	}
-	return a.install(rel, path, dir, a.keepRestart(restart), tries, true)
+	return a.install(rel, path, dir, nil)
 }
 
 // RetryUpdateNow is Try again: the automatic update downloads now instead
@@ -416,21 +463,43 @@ func (a *App) download(rel *selfupdate.Release, mandatory bool) (string, error) 
 }
 
 // install saves the accounts to start again, starts the installer and
-// quits. On error nothing is saved and the app goes on.
-func (a *App) install(rel *selfupdate.Release, path, dir string, restart []string, tries int, mandatory bool) error {
-	rec := vault.Resume{UIDs: restart, FromVersion: a.d.Version, ToVersion: rel.Version, SavedAt: a.d.Now(), Tries: tries}
-	if err := a.store.SaveResume(rec); err != nil {
+// quits. live is the "Update now" restart set; nil for the mandatory update
+// (its set is on the flow). On error the app goes on: "Update now" deletes
+// the record (it restarts the accounts itself), the mandatory update keeps
+// it, marked as not installed.
+func (a *App) install(rel *selfupdate.Release, path, dir string, live []string) error {
+	a.flowMu.Lock()
+	f := a.flow
+	mandatory := f.mandatory
+	if mandatory {
+		f.toVer, f.installerRan = rel.Version, true
+	} else {
+		f.restart = live
+	}
+	rec := vault.Resume{UIDs: f.filter(f.restart), FromVersion: a.d.Version, ToVersion: rel.Version,
+		SavedAt: a.d.Now(), Tries: f.tries, InstallerRan: true}
+	err := a.store.SaveResume(rec)
+	if err != nil && mandatory {
+		f.installerRan = false
+	}
+	a.flowMu.Unlock()
+	if err != nil {
 		// Installing now would lose which accounts were running.
 		return fmt.Errorf("save the running accounts: %w", err)
 	}
 	a.setUpdState(UpdateState{Phase: phaseInstalling, Version: rel.Version, Mandatory: mandatory}, time.Time{})
 	if err := a.d.RunInstaller(path, dir); err != nil {
-		if cerr := a.store.ClearResume(); cerr != nil {
+		a.flowMu.Lock()
+		if mandatory {
+			a.flow.installerRan = false
+			a.saveRecordLocked()
+		} else if cerr := a.store.ClearResume(); cerr != nil {
 			a.store.Logger().Warn("app: clear resume record", "err", cerr)
 		}
+		a.flowMu.Unlock()
 		return err
 	}
-	a.store.Logger().Info("app: installer started, quitting", "to", rel.Version, "accounts", len(restart))
+	a.store.Logger().Info("app: installer started, quitting", "to", rel.Version, "accounts", len(rec.UIDs))
 	a.QuitNow()
 	return nil
 }
@@ -479,10 +548,9 @@ func (a *App) InstallUpdate() error {
 	a.flowMu.Unlock()
 	a.setUpdState(UpdateState{Phase: phaseFinishing, Version: rel.Version, InFlight: a.inFlight()}, time.Time{})
 	a.drain()
-	restart := a.keepRestart(live)
-	if err := a.install(rel, path, dir, restart, 0, false); err != nil {
+	if err := a.install(rel, path, dir, live); err != nil {
 		// No update after all: carry on where the user was.
-		if len(restart) > 0 && a.isConnected() {
+		if restart := a.keepRestart(live); len(restart) > 0 && a.isConnected() {
 			a.eng.Start(restart...)
 		}
 		return a.endUpdate(err)

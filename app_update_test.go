@@ -792,7 +792,7 @@ func TestMandatoryAtStartNoAccountStarts(t *testing.T) {
 	if e.eng.enteredCount() == 0 {
 		t.Error("engine not put in update mode")
 	}
-	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" || rec.FromVersion != "0.1.1" || rec.ToVersion != "0.1.2" {
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" || rec.FromVersion != "0.1.1" || rec.ToVersion != "0.1.2" || !rec.InstallerRan {
 		t.Fatalf("resume record at install %+v", rec)
 	}
 	if err := e.app.RunAll(); !errors.Is(err, errUpdating) {
@@ -1053,7 +1053,7 @@ func TestMandatoryNotAppliedWaitsBeforeTrying(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}); err != nil {
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now(), InstallerRan: true}); err != nil {
 		t.Fatal(err)
 	}
 	pre.Close()
@@ -1135,7 +1135,11 @@ func TestUpdateNowKeepsProgressAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	pause := vault.Pause{Until: time.Now().Add(20 * time.Minute).Round(time.Second), Note: "Paused after 10 failed jobs in a row"}
-	if err := pre.SaveHolds(vault.Holds{Pauses: map[string]vault.Pause{"1001": pause}}); err != nil {
+	block := time.Now().Add(3 * time.Hour).Round(time.Second) // Facebook limited 1003's likes
+	if err := pre.SaveHolds(vault.Holds{
+		Pauses: map[string]vault.Pause{"1001": pause},
+		Blocks: map[string]map[string]time.Time{"1003": {"like": block}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	setBefore, _ := pre.LoadSettings()
@@ -1218,6 +1222,9 @@ func TestUpdateNowKeepsProgressAndResumes(t *testing.T) {
 		t.Errorf("1002 jobs today %d", v.JobsToday)
 	}
 	h, _ := store2.LoadHolds()
+	if b := h.Blocks["1003"]["like"]; !b.Equal(block) {
+		t.Errorf("kind block %v, want %v", b, block)
+	}
 	if p := h.Pauses["1001"]; !p.Until.Equal(pause.Until) || p.Note != pause.Note {
 		t.Errorf("pause %+v, want %+v", p, pause)
 	}
@@ -1229,5 +1236,122 @@ func TestUpdateNowKeepsProgressAndResumes(t *testing.T) {
 	}
 	if _, found, _ := store2.LoadResume(); found {
 		t.Error("resume record kept")
+	}
+}
+
+// The tool is closed while the automatic update waits to retry (or the
+// farmer installs by hand with Download manually): the accounts that were
+// running are already saved, so the next version starts them once. A Stop
+// during the update is saved too.
+func TestMandatoryClosedMidUpdateKeepsAccounts(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	eng := &fakeRunner{}
+	eng.setSnap(
+		engine.AccountStatus{UID: "1001", State: engine.Running},
+		engine.AccountStatus{UID: "1002", State: engine.Waiting},
+		engine.AccountStatus{UID: "1003", State: engine.Ready},
+	)
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	e.dlErrs = []error{errors.New("offline")}
+	e.app.startup(context.Background())
+	e.clk.waitFor(t, 2) // the drain bound, then the 1-minute retry wait
+	if st := lastState(t, e.ui); st.Phase != phaseRetrying {
+		t.Fatalf("state %+v", st)
+	}
+	rec, found, _ := e.store.LoadResume()
+	if !found || strings.Join(rec.UIDs, ",") != "1001,1002" || rec.InstallerRan || rec.ToVersion != "0.1.2" {
+		t.Fatalf("record while retrying %+v found=%v", rec, found)
+	}
+	e.app.StopAccounts([]string{"1002"})
+	e.app.shutdown(context.Background()) // the farmer closes the tool
+	rec, found, _ = e.store.LoadResume()
+	if !found || strings.Join(rec.UIDs, ",") != "1001" || rec.InstallerRan {
+		t.Fatalf("record after close %+v found=%v", rec, found)
+	}
+	if e.installCount() != 0 {
+		t.Fatal("installed")
+	}
+
+	// Installed by hand: the new version starts 1001 once.
+	eng2 := &fakeRunner{}
+	nw := newUpdEnv(t, dir, "0.1.2", eng2, nil)
+	nw.manifest = mandatoryManifest()
+	nw.app.startup(context.Background())
+	waitUntil(t, "restart", func() bool { return len(eng2.startedUIDs()) > 0 })
+	if got := strings.Join(eng2.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+}
+
+// Reopened on the same version before installing (closed mid-update): the
+// update goes on at once (no retry pause: no install failed) and still
+// carries the saved accounts.
+func TestMandatoryReopenedBeforeInstallCarriesAccounts(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.1", ToVersion: "0.1.2", SavedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	e := newUpdEnv(t, dir, "0.1.1", &fakeRunner{}, mandatoryManifest())
+	e.app.startup(context.Background())
+	waitUntil(t, "installer", func() bool { return e.installCount() == 1 })
+	if w := e.clk.list(); len(w) != 1 || w[0] != updateDrainWait {
+		t.Fatalf("waits %v, want only the drain bound", w)
+	}
+	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" || rec.Tries != 0 || !rec.InstallerRan {
+		t.Fatalf("record %+v", rec)
+	}
+	if got := e.eng.startedUIDs(); len(got) != 0 {
+		t.Fatalf("started %v", got)
+	}
+}
+
+// The saved manifest says this tool is outdated, but the owner rolled the
+// release back meanwhile: Run / Start / Add wait for the first update check,
+// which finds no mandatory release, so nothing updates and the accounts of
+// the last update start.
+func TestSavedMandatoryRolledBackAtStart(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.0", ToVersion: "0.1.1", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	release := make(chan struct{})
+	e.app.d.FetchManifest = func(ctx context.Context) (*selfupdate.Release, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &selfupdate.Release{Version: "0.1.1", URL: "https://example.test/s.exe", SHA256: "ab"}, nil
+	}
+	e.app.startup(context.Background())
+	if err := e.app.RunAll(); !errors.Is(err, errUpdating) {
+		t.Fatalf("RunAll before the first check: %v", err)
+	}
+	if len(eng.startedUIDs()) != 0 || e.eng.enteredCount() != 0 {
+		t.Fatal("started or updating before the first check")
+	}
+	close(release)
+	waitUntil(t, "restart", func() bool { return len(eng.startedUIDs()) > 0 })
+	if got := strings.Join(eng.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+	if err := e.app.RunAll(); err != nil {
+		t.Fatalf("RunAll after the check: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if e.eng.enteredCount() != 0 || len(e.ui.named(eventUpdateState)) != 0 || e.installCount() != 0 {
+		t.Fatal("updated after a rollback")
 	}
 }

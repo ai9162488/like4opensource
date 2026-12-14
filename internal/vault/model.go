@@ -81,6 +81,9 @@ type Resume struct {
 	// Tries counts earlier installs of this update that did not apply (the
 	// tool came back on FromVersion).
 	Tries int `json:"tries"`
+	// InstallerRan: written for the installer run (false: written while the
+	// update was still finishing jobs, downloading or waiting to retry).
+	InstallerRan bool `json:"installerRan"`
 }
 
 // Pause keeps an account from fetching tasks until Until.

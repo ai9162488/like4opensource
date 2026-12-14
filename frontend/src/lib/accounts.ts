@@ -62,8 +62,14 @@ export function fixMode(a: AccountView): 'login' | 'proxy' | 'accept' {
   return 'login';
 }
 
+/** The row waits for the update to end (lib/update.ts): grey, not a warning. */
+function isHeld(a: AccountView): boolean {
+  return !!(a as { held?: boolean }).held;
+}
+
 /** Colour of the status dot on the avatar. */
 export function dotClass(a: AccountView): string {
+  if (isHeld(a)) return '';
   if (isProblem(a)) return 'x';
   if (a.state === 'Running') return 'r';
   if (a.state === 'Waiting' || a.state === 'Paused') return 'w';
@@ -71,6 +77,7 @@ export function dotClass(a: AccountView): string {
 }
 
 export function pillClass(a: AccountView): string {
+  if (isHeld(a)) return '';
   if (isProblem(a)) return 'x';
   if (a.state === PENDING) return 'p';
   if (a.state === 'Running') return 'r';

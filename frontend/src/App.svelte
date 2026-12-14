@@ -11,14 +11,15 @@
   import AddAccountsDialog from './components/AddAccountsDialog.svelte';
   import { errText } from './lib/api';
   import { askRemove } from './lib/actions';
-  import { accounts, confirmQuit, focusUID, initStore, openPopover, route, selection, settings } from './lib/store';
+  import { confirmQuit, focusUID, initStore, openPopover, route, selection, settings } from './lib/store';
   import { addDialog, confirmRequest, notice, shownSelection } from './lib/ui';
+  import { shownAccounts } from './lib/update';
 
   let loadError = '';
 
   // The saved theme wins once the settings are loaded; dark until then.
   $: if ($settings) document.documentElement.dataset.theme = $settings.theme === 'light' ? 'light' : 'dark';
-  $: focused = $focusUID ? $accounts.find((a) => a.uid === $focusUID) : undefined;
+  $: focused = $focusUID ? $shownAccounts.find((a) => a.uid === $focusUID) : undefined;
   // Leaving the main screen closes whatever was open on it.
   $: if ($route !== 'main') {
     openPopover.set(null);

@@ -11,6 +11,7 @@
   import { currencyLabel, fmtUSDC } from '../lib/money';
   import { feedEvents, focusUID, isRunnable, now, openPopover, profile, settings } from '../lib/store';
   import { togglePopover, waitNow } from '../lib/ui';
+  import { updateLocked } from '../lib/update';
 
   export let a: AccountView;
 
@@ -77,7 +78,7 @@
       {:else if a.state === PENDING}
         <button class="run" disabled title="like4likes is reviewing this account">⏳&nbsp; Under review</button>
       {:else}
-        <button class="run" disabled={!isRunnable(a)} on:click={() => startAccounts([a.uid])}>▶&nbsp; Start this account</button>
+        <button class="run" disabled={!isRunnable(a) || $updateLocked} title={$updateLocked ? 'Updating' : undefined} on:click={() => startAccounts([a.uid])}>▶&nbsp; Start this account</button>
       {/if}
       <button bind:this={moreBtn} class="more" class:open={key === 'detail:more'} title="More" aria-label="More actions" on:click={() => open('detail:more', 'menu', moreBtn)}>⋯</button>
     </div>

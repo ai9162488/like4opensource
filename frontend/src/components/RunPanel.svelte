@@ -1,12 +1,15 @@
 <script lang="ts">
   import HourBars from './HourBars.svelte';
-  import { api } from '../lib/api';
+  import { api, errText } from '../lib/api';
+  import { say } from '../lib/ui';
+  import { plural, restartCount, updateLocked } from '../lib/update';
   import { fmtUSDC, currencyLabel } from '../lib/money';
   import { KIND_CHIPS, chipOn, toggleChip } from '../lib/kinds';
   import { canCapDown as capDownOK, canCapUp as capUpOK, nextCap } from '../lib/cap';
   import type { KindChip } from '../lib/kinds';
   import {
     accounts, connected, globalBlock, isRunnable, now, profile, running, runningSince, saveSettings, settings, settingsError, today,
+    updateState,
   } from '../lib/store';
 
   // Job delay steps through these ranges (seconds); a saved range that is not
@@ -28,7 +31,11 @@
   }
 
   async function runAll(): Promise<void> {
-    await api.runAll();
+    try {
+      await api.runAll();
+    } catch (e) {
+      say(errText(e)); // e.g. refused while the tool updates
+    }
   }
 
   async function stopAll(): Promise<void> {
@@ -100,12 +107,24 @@
     <div><b>{$today.skipped}</b><span>Skipped</span></div>
   </div>
 
-  {#if $running || stopping}
+  {#if $updateLocked}
+    <!-- The update holds the accounts: they start again after it. -->
+    <button class="run dis" disabled title="Updating">▶&nbsp; Run all</button>
+  {:else if $running || stopping}
     <button class="run stop" on:click={stopAll} disabled={stopping}>{stopping ? 'Stopping…' : '■  Stop all'}</button>
   {:else}
     <button class="run" on:click={runAll} disabled={!$connected || ready === 0}>▶&nbsp; Run all ({ready})</button>
   {/if}
   <div class="runmeta">
+    {#if $updateLocked && $updateState}
+      {#if $updateState.phase === 'finishing'}
+        <span>Updating to {$updateState.version}</span>
+        <b class="wb">{plural($updateState.inFlight, 'task', 'tasks')} left</b>
+      {:else}
+        <span>Paused for the update</span>
+        <b class="wb">{$restartCount} will restart</b>
+      {/if}
+    {:else}
     {#if block}
       <span class="warn" title={block[1]}>{block[0]}</span>
     {:else if $running}
@@ -117,6 +136,7 @@
       <b>{activeN} / {$accounts.length} active</b>
     {:else}
       <b>{ready} {ready === 1 ? 'account' : 'accounts'} ready</b>
+    {/if}
     {/if}
   </div>
 
@@ -177,6 +197,8 @@
   .runmeta > * { white-space: nowrap; }
   .runmeta b { color: var(--ok); font-weight: 600; }
   .runmeta .warn { color: var(--wa); font-weight: 600; }
+  .runmeta .wb { color: var(--wa); }
+  .run.dis { opacity: .4; cursor: not-allowed; }
   .opt { display: flex; flex-direction: column; gap: 10px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .row > span { color: var(--tx2); white-space: nowrap; }

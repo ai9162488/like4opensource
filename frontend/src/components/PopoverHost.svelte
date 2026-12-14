@@ -8,7 +8,8 @@
   import CapPopover from './CapPopover.svelte';
   import SettingsPopover from './SettingsPopover.svelte';
   import { SORTS } from '../lib/accounts';
-  import { accounts, openPopover } from '../lib/store';
+  import { accounts, openPopover, update } from '../lib/store';
+  import { noteLines } from '../lib/update';
   import { sortKey } from '../lib/ui';
 
   $: p = $openPopover;
@@ -17,7 +18,7 @@
   $: if (p && p.uids.length > 0 && picked.length === 0) openPopover.set(null);
   $: one = picked[0];
   $: menu = p?.kind === 'menu' || p?.kind === 'sort';
-  $: width = p?.kind === 'menu' ? 210 : p?.kind === 'sort' ? 170 : p?.kind === 'settings' ? 260 : 320;
+  $: width = p?.kind === 'menu' ? 210 : p?.kind === 'sort' ? 170 : p?.kind === 'settings' ? 260 : p?.kind === 'notes' ? 300 : 320;
 
   function close(): void {
     openPopover.set(null);
@@ -33,7 +34,7 @@
       align={p.bulk ? 'start' : 'end'}
       inset={p.kind === 'menu' ? 11 : 9}
       gap={p.bulk ? 9 : -13}
-      useFrame={p.kind !== 'settings' && p.kind !== 'sort'}
+      useFrame={p.kind !== 'settings' && p.kind !== 'sort' && p.kind !== 'notes'}
       label={p.kind}
       on:close={close}
     >
@@ -49,6 +50,13 @@
         <CapPopover a={one} />
       {:else if p.kind === 'settings'}
         <SettingsPopover />
+      {:else if p.kind === 'notes'}
+        <div class="pop-body notes">
+          <h4>What's new in {$update?.version || 'this version'}</h4>
+          <ul>
+            {#each noteLines($update?.notes) as line, i (i)}<li>{line}</li>{/each}
+          </ul>
+        </div>
       {:else if p.kind === 'sort'}
         <div class="menu-body" role="menu">
           {#each SORTS as s (s.id)}
@@ -61,3 +69,8 @@
     </Popover>
   {/key}
 {/if}
+
+<style>
+  .notes ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; user-select: text; }
+  .notes li { color: var(--tx2); }
+</style>

@@ -2,7 +2,7 @@
 // (status, global, feed, confirm-quit).
 import { get, readable, writable } from 'svelte/store';
 import { api, errText, onEvent } from './api';
-import type { AccountView, DayStats, FeedEvent, GlobalView, Profile, Release, Settings, UIState } from './api';
+import type { AccountView, DayStats, FeedEvent, GlobalView, Profile, Release, Settings, UIState, UpdateState } from './api';
 import { PROBLEM_STATES } from './kinds';
 import type { PopState } from './ui';
 
@@ -27,6 +27,16 @@ export const globalBlock = writable('');
 export const refused = writable(false);
 /** A newer release found by the update check (null when this is the latest). */
 export const update = writable<Release | null>(null);
+
+/** The update under way ("updateState"), with when this phase was first seen (client clock). */
+export interface UpdState extends UpdateState {
+  /** When this payload arrived (retry countdown). */
+  at: number;
+  /** When the phase began. */
+  phaseAt: number;
+}
+/** null when no update is under way. */
+export const updateState = writable<UpdState | null>(null);
 export const blockUntil = writable<string>('');
 export const selection = writable<Set<string>>(new Set());
 export const focusUID = writable<string | null>(null);
@@ -56,6 +66,7 @@ let started = false;
 let statusSeq = 0;
 let globalSeq = 0;
 let updateSeq = 0;
+let updStateSeq = 0;
 let feedBuffer: FeedEvent[] | null = null;
 let inflight: Promise<void> | null = null;
 
@@ -81,6 +92,10 @@ export async function initStore(): Promise<void> {
   onEvent<Release | null>('update', (rel) => {
     updateSeq++;
     update.set(rel && rel.version ? rel : null);
+  });
+  onEvent<UpdateState | null>('updateState', (s) => {
+    updStateSeq++;
+    applyUpdState(s);
   });
 
   let day = dayKey(new Date());
@@ -109,6 +124,7 @@ async function load(): Promise<void> {
   const s0 = statusSeq;
   const g0 = globalSeq;
   const u0 = updateSeq;
+  const us0 = updStateSeq;
   feedBuffer = [];
   let st: UIState;
   try {
@@ -122,6 +138,7 @@ async function load(): Promise<void> {
 
   version.set(st.version || '');
   if (updateSeq === u0) update.set(st.update && st.update.version ? st.update : null);
+  if (updStateSeq === us0) applyUpdState(st.updateState);
   if (savesPending === 0) settings.set(normalizeSettings(st.settings));
   if (statusSeq === s0) applyAccounts(st.accounts || []);
   if (globalSeq === g0) {
@@ -148,6 +165,22 @@ function feedKey(e: FeedEvent): string {
 
 function dayKey(d: Date): string {
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function applyUpdState(s: UpdateState | null | undefined): void {
+  if (!s || !s.phase) {
+    updateState.set(null);
+    return;
+  }
+  const prev = get(updateState);
+  const now = Date.now();
+  const same = !!prev && prev.phase === s.phase;
+  updateState.set({
+    ...s,
+    restart: Array.isArray(s.restart) ? s.restart : [],
+    at: now,
+    phaseAt: same && prev ? prev.phaseAt : now,
+  } as UpdState);
 }
 
 function applyAccounts(rows: AccountView[]): void {

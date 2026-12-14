@@ -15,6 +15,7 @@ export type PreviewLine = main.PreviewLine;
 export type AddSummary = main.AddSummary;
 export type ProbeResult = netx.ProbeResult;
 export type Release = selfupdate.Release;
+export type UpdateState = main.UpdateState;
 
 /** Payload of the "global" event. */
 export interface GlobalView {
@@ -30,6 +31,8 @@ export interface GlobalView {
 
 export const SIGNUP_URL = 'https://web.like4likes.com/register';
 export const API_DOCS_URL = 'https://web.like4likes.com/api-docs';
+/** The site's download page ("Download manually"). */
+export const DOWNLOAD_URL = 'https://web.like4likes.com/download';
 
 /** Turns a rejected binding call into a message for the user. */
 export function errText(e: unknown): string {
@@ -70,6 +73,8 @@ export const api = {
 
   checkUpdate: (): Promise<Release | null> => App.CheckUpdate(),
   installUpdate: (): Promise<void> => App.InstallUpdate(),
+  /** Try again: the automatic update downloads now (only while it waits to retry). */
+  retryUpdateNow: (): Promise<void> => App.RetryUpdateNow(),
 
   minimise: (): Promise<void> => App.Minimise(),
   toggleMaximise: (): Promise<void> => App.ToggleMaximise(),
@@ -83,6 +88,6 @@ export function openURL(url: string): void {
   BrowserOpenURL(url);
 }
 
-export function onEvent<T = unknown>(name: 'feed' | 'status' | 'global' | 'confirm-quit' | 'update', cb: (data: T) => void): () => void {
+export function onEvent<T = unknown>(name: 'feed' | 'status' | 'global' | 'confirm-quit' | 'update' | 'updateState', cb: (data: T) => void): () => void {
   return EventsOn(name, cb);
 }

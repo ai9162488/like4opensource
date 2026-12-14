@@ -9,7 +9,8 @@ import (
 	"like4likes-tool/internal/vault"
 )
 
-// newDemoApp builds the app on demo data (L4L_DEMO=1 only): a fresh
+// newDemoApp builds the app on demo data (L4L_DEMO=1 only; L4L_DEMO_UPDATE
+// adds a fake update): a fresh
 // temporary data folder with made-up accounts, and fake like4likes and
 // Facebook back ends. The real data folder is never opened.
 func newDemoApp() (*App, error) {
@@ -26,7 +27,7 @@ func newDemoApp() (*App, error) {
 		return nil, err
 	}
 	store.Logger().Info("app: demo mode", "dir", dir)
-	return newApp(appDeps{
+	deps := appDeps{
 		Store:  store,
 		NewAPI: func(token string) likeAPI { return d.APIFor(token) },
 		NewRunner: func(ed engine.Deps) runner {
@@ -37,5 +38,18 @@ func newDemoApp() (*App, error) {
 		Probe:  d.Probe,
 		// Always up to date: the demo never downloads anything.
 		CheckUpdate: func(context.Context) (*selfupdate.Release, error) { return nil, nil },
-	}), nil
+	}
+	// L4L_DEMO_UPDATE: a fake 0.1.2 release, download and installer (see
+	// internal/demo/update.go); still no network.
+	if mode := demo.UpdateMode(); mode != "" {
+		d.EnableUpdate(mode)
+		deps.CheckUpdate = nil
+		deps.Version = demo.UpdateFrom
+		deps.FetchManifest = d.Manifest
+		deps.DownloadUpdate = d.DownloadUpdate
+		deps.RunInstaller = d.RunInstaller
+		deps.InstallDir = d.InstallDir
+		store.Logger().Info("app: demo update", "mode", mode)
+	}
+	return newApp(deps), nil
 }

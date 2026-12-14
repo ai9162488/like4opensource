@@ -9,7 +9,8 @@
   import type { SortKey, Tab } from '../lib/accounts';
   import type { AccountView } from '../lib/api';
   import { currencyLabel } from '../lib/money';
-  import { accounts, focusUID, openPopover, profile, selection } from '../lib/store';
+  import { focusUID, openPopover, profile, selection } from '../lib/store';
+  import { shownAccounts as accounts, updateLocked } from '../lib/update';
   import { addDialog, checking, narrow, shownSelection, sortKey, togglePopover, waitNow } from '../lib/ui';
 
   let tab: Tab = 'all';
@@ -149,8 +150,8 @@
   <div class="mh">
     <h3>Accounts<span>{$accounts.length}</span></h3>
     <span class="sp" />
-    <button class="btn" on:click={() => addDialog.set('file')}>⇪ Import file</button>
-    <button class="btn pri" on:click={() => addDialog.set('paste')}>＋ Add accounts</button>
+    <button class="btn" class:dis={$updateLocked} disabled={$updateLocked} title={$updateLocked ? 'Updating' : undefined} on:click={() => addDialog.set('file')}>⇪ Import file</button>
+    <button class="btn pri" class:dis={$updateLocked} disabled={$updateLocked} title={$updateLocked ? 'Updating' : undefined} on:click={() => addDialog.set('paste')}>＋ Add accounts</button>
   </div>
 
   <div class="tabs" role="tablist">
@@ -227,6 +228,7 @@
   .mh { display: flex; align-items: center; gap: 12px; flex: none; }
   .mh h3 { margin: 0; font-family: var(--f-display); font-size: 18px; font-weight: 600; }
   .mh h3 span { color: var(--mu); font-weight: 500; margin-left: 4px; }
+  .mh .btn.dis { opacity: .4; cursor: not-allowed; }
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--ln); flex: none; }
   .tabs button { padding: 8px 12px; color: var(--mu); font-weight: 500; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
   .tabs button:hover:not(.on) { color: var(--tx2); }

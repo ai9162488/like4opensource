@@ -161,6 +161,7 @@ type Demo struct {
 	rewards  map[string]float64   // job id -> reward
 	seq      int
 	reviewIn time.Duration
+	upd      *updateDemo // fake update (EnvUpdate), nil when off
 }
 
 // New builds the demo back ends.
@@ -376,6 +377,9 @@ func (a *API) FetchTasks(ctx context.Context, account string, kinds []string, li
 	if err := d.pause(ctx, 150*time.Millisecond, 500*time.Millisecond); err != nil {
 		return nil, err
 	}
+	if err := d.fetchRefused(); err != nil {
+		return nil, err
+	}
 	d.mu.Lock()
 	until, pending := d.pending[account]
 	s := d.byUID[account]
@@ -515,7 +519,13 @@ func (w *Worker) WhoAmI(ctx context.Context) (fb.Identity, error) {
 
 // Perform takes a few seconds and mostly succeeds.
 func (w *Worker) Perform(ctx context.Context, kind, objectID, text string) fb.Result {
-	if err := w.d.pause(ctx, 2*time.Second, 7*time.Second); err != nil {
+	w.d.performStart(w.acc.UID)
+	err := w.d.pause(ctx, 2*time.Second, 7*time.Second)
+	if err == nil {
+		err = w.d.performHold(ctx, w.acc.UID) // a job finished during the update demo
+	}
+	w.d.performDone(w.acc.UID)
+	if err != nil {
 		return fb.Result{Outcome: fb.Failed, Note: "cancelled"}
 	}
 	w.d.mu.Lock()

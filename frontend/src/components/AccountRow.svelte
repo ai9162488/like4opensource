@@ -1,6 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
-  import type { AccountView } from '../lib/api';
+  import type { RowView } from '../lib/update';
+  import { updateLocked } from '../lib/update';
   import {
     avatarColour, dotClass, fixMode, initials, kindLabel, pillClass, pillText, proxyLong, proxyShort, rowAction, statusLine, PENDING,
   } from '../lib/accounts';
@@ -9,7 +10,7 @@
   import { openPopover } from '../lib/store';
   import { narrow, togglePopover } from '../lib/ui';
 
-  export let a: AccountView;
+  export let a: RowView;
   export let selected = false;
   /** Opened in the detail panel, or a menu / fix box of this row is open. */
   export let focused = false;
@@ -87,7 +88,9 @@
       <span class="pill {pillClass(a)}" title={a.state}>{checking ? 'Checking…' : pillText(a, nowMs)}</span>
       <em class:z={earned <= 0}>{amount}</em>
     </div>
-    {#if running && a.currentKind}
+    {#if a.finishing}
+      <small title="{kindLabel(a.currentKind)} → {a.currentTarget}">Finishing this task…</small>
+    {:else if running && a.currentKind}
       <small title="{kindLabel(a.currentKind)} → {a.currentTarget}">{kindLabel(a.currentKind)} → <b>{a.currentTarget}</b></small>
     {:else}
       <small title={statusLine(a)}>{statusLine(a)}</small>
@@ -97,6 +100,8 @@
   <div class="act">
     {#if action === 'stop'}
       <button class="pb stop" title="Stop this account" aria-label="Stop this account" on:click|stopPropagation={() => stopAccounts([a.uid])}>■</button>
+    {:else if action === 'start' && $updateLocked}
+      <button class="pb go dis" disabled title="Updating" aria-label="Start this account (updating)">▶</button>
     {:else if action === 'start'}
       <button class="pb go" title="Start this account" aria-label="Start this account" on:click|stopPropagation={() => startAccounts([a.uid])}>▶</button>
     {:else if action === 'pending'}
@@ -137,6 +142,7 @@
   .prog { height: 3px; border-radius: 2px; background: var(--s2); overflow: hidden; }
   .prog i { display: block; height: 100%; background: linear-gradient(90deg, var(--pr), var(--cy)); transition: width .4s; }
   .act { display: flex; gap: 4px; justify-content: flex-end; min-width: 0; }
+  .pb.dis { opacity: .4; cursor: not-allowed; }
   /* Narrow window: give the status column the room it needs (same grid as the header). */
   @media (max-width: 1199px) {
     /* Floors fit the longest name / UID, an IPv4 proxy and the widest pill + amount. */

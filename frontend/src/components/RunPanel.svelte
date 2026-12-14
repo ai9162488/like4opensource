@@ -117,7 +117,11 @@
   {/if}
   <div class="runmeta">
     {#if $updateLocked && $updateState}
-      {#if $updateState.phase === 'finishing'}
+      {#if $updateState.phase === 'finishing' && $updateState.inFlight === 0}
+        <!-- Short label: "Updating to 0.1.2" + this does not fit in the 232 px column. -->
+        <span>Updating</span>
+        <b class="wb">Stopping the accounts…</b>
+      {:else if $updateState.phase === 'finishing'}
         <span>Updating to {$updateState.version}</span>
         <b class="wb">{plural($updateState.inFlight, 'task', 'tasks')} left</b>
       {:else}

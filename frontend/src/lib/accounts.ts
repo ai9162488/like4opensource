@@ -38,8 +38,11 @@ export function needsLogin(a: AccountView): boolean {
   return isLoginDead(a) || a.state === WRONG_ACCOUNT;
 }
 
-/** Which tab an account belongs to (the tabs other than All split the list). */
+/** Which tab an account belongs to (the tabs other than All split the list; 'all' = no other tab). */
 export function tabOf(a: AccountView): Tab {
+  // Held by the update: neither running nor off (it starts again after the
+  // update), so it is only counted under All.
+  if (isHeld(a)) return 'all';
   if (a.state === PENDING) return 'pending';
   if (isProblem(a)) return 'attention';
   if (a.active) return 'running';

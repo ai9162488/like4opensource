@@ -597,8 +597,9 @@ func (a *App) RetryUpdateNow() error {
 func (a *App) download(rel *selfupdate.Release, mandatory bool) (string, error) {
 	ctx, cancel := context.WithTimeout(a.base, installTimeout)
 	defer cancel()
-	// Sent on each whole-percent change (each whole MB when the size is unknown).
-	last := int64(-1)
+	// Sent at once when the size becomes known, then on each whole-percent
+	// change (each whole MB while the size is unknown).
+	last, lastTotal := int64(-1), int64(-1)
 	send := func(done, total int64) {
 		done = max(done, 0)
 		p, key := 0, done>>20
@@ -609,10 +610,10 @@ func (a *App) download(rel *selfupdate.Release, mandatory bool) (string, error) 
 		} else {
 			total = 0
 		}
-		if key == last {
+		if key == last && total == lastTotal {
 			return
 		}
-		last = key
+		last, lastTotal = key, total
 		a.setUpdState(UpdateState{Phase: phaseDownloading, Version: rel.Version, Mandatory: mandatory, Percent: p,
 			DoneBytes: done, TotalBytes: total}, time.Time{})
 	}

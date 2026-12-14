@@ -91,7 +91,12 @@ export function noteLines(notes: string | undefined | null): string[] {
 export function feedRow(s: UpdState, locked: boolean, retry: number, restartN: number): { what: string; sub: string; amount: string; cls: '' | 'no' | 'wt' } {
   switch (s.phase) {
     case 'finishing':
-      return { what: `Updating to ${s.version}`, sub: `no new tasks · ${s.inFlight} finishing`, amount: 'stopping', cls: 'wt' };
+      return {
+        what: `Updating to ${s.version}`,
+        sub: s.inFlight > 0 ? `no new tasks · ${s.inFlight} finishing` : 'no new tasks · stopping the accounts',
+        amount: 'stopping',
+        cls: 'wt',
+      };
     case 'downloading':
       return {
         what: `Downloading update ${s.version}`,

@@ -1911,6 +1911,12 @@ func TestUpdateStateRestartAndBytes(t *testing.T) {
 	pre.Close()
 	eng := &fakeRunner{holdIdle: true}
 	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	fake := e.app.d.DownloadUpdate
+	e.app.d.DownloadUpdate = func(ctx context.Context, rel *selfupdate.Release, progress func(int64, int64)) (string, error) {
+		progress(0, 100) // the size is known before any byte: sent at once (the bar shows 0%)
+		progress(0, 100)
+		return fake(ctx, rel, progress)
+	}
 	e.app.startup(context.Background())
 	waitUntil(t, "finishing", func() bool { return len(phases(e.ui)) > 0 })
 	if st := lastState(t, e.ui); st.Phase != phaseFinishing || strings.Join(st.Restart, ",") != "1001,1003" {
@@ -1945,7 +1951,7 @@ func TestUpdateStateRestartAndBytes(t *testing.T) {
 			t.Errorf("%s restart %v", s.Phase, s.Restart)
 		}
 	}
-	if got := strings.Join(bytes, " "); got != "0/0=0% 50/100=50% 100/100=100%" {
+	if got := strings.Join(bytes, " "); got != "0/0=0% 0/100=0% 50/100=50% 100/100=100%" {
 		t.Errorf("download bytes %s", got)
 	}
 }

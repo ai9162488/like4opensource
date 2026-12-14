@@ -329,3 +329,19 @@ func TestFetchReturnsManifestEvenWhenNotNewer(t *testing.T) {
 		t.Fatal("Fetch must refuse plain http")
 	}
 }
+
+func TestGenerationForIgnoresBadNames(t *testing.T) {
+	rel := &Release{Generations: []Generation{
+		{Name: "like4likes_2\n", From: "0.1.0"}, // trailing newline is trimmed: valid
+		{Name: "foo", From: "0.1.1"},
+		{Name: "like4likes_", From: "0.1.2"},
+		{Name: "Like4likes_9", From: "0.1.3"},
+		{Name: "like4likes_3x", From: "0.1.4"},
+	}}
+	if got := GenerationFor(rel, "0.2.0"); got != "like4likes_2" {
+		t.Fatalf("got %q", got)
+	}
+	if got := GenerationFor(&Release{Generations: []Generation{{Name: "foo", From: "0.1.0"}}}, "0.2.0"); got != "like4likes_1" {
+		t.Fatalf("got %q", got)
+	}
+}

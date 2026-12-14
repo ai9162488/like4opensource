@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -139,6 +140,14 @@ func isNewer(remote, current string) bool {
 	return ok && c > 0
 }
 
+var generationName = regexp.MustCompile(`^like4likes_\d+$`)
+
+// ValidVersion reports whether s is a MAJOR.MINOR.PATCH version.
+func ValidVersion(s string) bool {
+	_, ok := parseVersion(s)
+	return ok
+}
+
 // GenerationFor is the tool generation for a tool running version current:
 // the name of the mark with the highest From that is not above current.
 // Malformed marks are skipped; with no mark that applies, or no manifest,
@@ -149,7 +158,7 @@ func GenerationFor(rel *Release, current string) string {
 		return name
 	}
 	for _, g := range rel.Generations {
-		if strings.TrimSpace(g.Name) == "" {
+		if !generationName.MatchString(strings.TrimSpace(g.Name)) {
 			continue
 		}
 		if c, ok := compareVersions(g.From, current); !ok || c > 0 {

@@ -5,6 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -393,5 +396,52 @@ func TestManifestNewerStillOffered(t *testing.T) {
 	}
 	if st := h.app.State(); st.Update == nil || st.Update.Version != "0.1.2" {
 		t.Fatalf("State().Update = %+v", st.Update)
+	}
+}
+
+// A reply without a valid version (e.g. "{}") never replaces a good manifest.
+func TestInvalidManifestKeepsSaved(t *testing.T) {
+	store, err := vault.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	reply := manifestRel()
+	a := newApp(appDeps{Store: store, Version: "0.1.2", UI: &fakeUI{},
+		FetchManifest: func(context.Context) (*selfupdate.Release, error) { return reply, nil },
+		NewRunner:     func(engine.Deps) runner { return &fakeRunner{} }})
+	defer a.stopBase()
+	if _, err := a.CheckUpdate(); err != nil {
+		t.Fatal(err)
+	}
+	reply = &selfupdate.Release{}
+	if _, err := a.CheckUpdate(); err == nil {
+		t.Fatal("empty manifest accepted")
+	}
+	if g := a.generation(); g != "like4likes_2" {
+		t.Fatalf("generation %q", g)
+	}
+	raw, _ := store.LoadManifest()
+	if !strings.Contains(string(raw), "like4likes_2") {
+		t.Fatalf("saved manifest overwritten: %s", raw)
+	}
+}
+
+// A corrupt manifest.json is set aside and the app starts on the default.
+func TestCorruptManifestFileStartsDefault(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	a := newApp(appDeps{Store: store, Version: "0.1.2", UI: &fakeUI{},
+		NewRunner: func(engine.Deps) runner { return &fakeRunner{} }})
+	defer a.stopBase()
+	if g := a.generation(); g != l4l.ToolAPI {
+		t.Fatalf("generation %q", g)
 	}
 }

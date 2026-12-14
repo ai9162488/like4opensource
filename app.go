@@ -1233,6 +1233,10 @@ func (a *App) CheckUpdate() (*selfupdate.Release, error) {
 		if err != nil {
 			return nil, err
 		}
+		if m == nil || !selfupdate.ValidVersion(m.Version) {
+			a.store.Logger().Warn("app: manifest ignored, no valid version")
+			return nil, errors.New("update manifest has no valid version")
+		}
 		a.setManifest(m)
 		rel = selfupdate.Newer(m, a.d.Version)
 	}

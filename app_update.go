@@ -271,10 +271,13 @@ func (a *App) targetVersion() string {
 
 // ---- resume after an update ----
 
-// loadResume reads the record of an update and deletes it at once, so a
-// crash while starting never starts the accounts twice (a normal exit
-// before they start saves them again: keepCarry). Without a connection they
-// wait in memory until the first Connect (resumeAccounts).
+// loadResume reads the record of an update. The accounts wait in memory
+// (carry) until they can start (resumeAccounts: after the first update
+// check, or after Connect). The record stays on disk, rewritten as "no
+// install pending" (FromVersion = this version, InstallerRan false, Tries
+// counting an install that did not apply), so a crash before they start
+// keeps them; resumeAccounts deletes it right before starting them, so a
+// crash after that never starts them twice.
 func (a *App) loadResume(connected bool) {
 	log := a.store.Logger()
 	rec, found, err := a.store.LoadResume()
@@ -283,9 +286,6 @@ func (a *App) loadResume(connected bool) {
 	}
 	if !found {
 		return
-	}
-	if err := a.store.ClearResume(); err != nil {
-		log.Warn("app: clear resume record", "err", err)
 	}
 	if !connected {
 		log.Info("app: not connected, accounts from the update start after connecting", "accounts", len(rec.UIDs))
@@ -301,32 +301,44 @@ func (a *App) loadResume(connected bool) {
 	}
 	a.flowMu.Lock()
 	a.carry, a.carryTries, a.carryTo = rec.UIDs, tries, rec.ToVersion
+	a.saveCarryLocked()
 	a.flowMu.Unlock()
 }
 
-// putCarry gives back accounts taken with takeCarry that could not start.
+// saveCarryLocked writes the accounts not started yet as the resume record
+// (flowMu held, like every record write, so it never overwrites a newer
+// record of an update). FromVersion is this version and InstallerRan
+// false: no install is pending, and carryTries already counts an install
+// that did not apply.
+func (a *App) saveCarryLocked() {
+	if len(a.carry) == 0 {
+		return
+	}
+	rec := vault.Resume{UIDs: a.carry, FromVersion: a.d.Version, ToVersion: a.carryTo, SavedAt: a.d.Now(), Tries: a.carryTries}
+	if err := a.store.SaveResume(rec); err != nil {
+		a.store.Logger().Warn("app: save accounts to start later", "err", err)
+	}
+}
+
+// putCarry gives back accounts taken with takeCarry that could not start
+// (and saves them again).
 func (a *App) putCarry(uids []string, tries int) {
+	if len(uids) == 0 {
+		return
+	}
 	a.flowMu.Lock()
 	defer a.flowMu.Unlock()
 	a.carry = append(append([]string(nil), uids...), a.carry...)
 	a.carryTries = max(a.carryTries, tries)
+	a.saveCarryLocked()
 }
 
 // keepCarry saves the accounts of the last update that have not started
-// yet, at exit, so the next start runs them. FromVersion is this version and
-// InstallerRan false: no install is pending, and carryTries already counts
-// an install that did not apply.
+// yet, at exit, so the next start runs them.
 func (a *App) keepCarry() {
 	a.flowMu.Lock()
-	uids, tries, to := a.carry, a.carryTries, a.carryTo
-	a.flowMu.Unlock()
-	if len(uids) == 0 {
-		return
-	}
-	rec := vault.Resume{UIDs: uids, FromVersion: a.d.Version, ToVersion: to, SavedAt: a.d.Now(), Tries: tries}
-	if err := a.store.SaveResume(rec); err != nil {
-		a.store.Logger().Warn("app: save accounts to start later", "err", err)
-	}
+	defer a.flowMu.Unlock()
+	a.saveCarryLocked()
 }
 
 // takeCarry hands out the accounts of the resume record once.
@@ -348,15 +360,28 @@ func (a *App) resumeAccounts() {
 	if len(uids) == 0 {
 		return
 	}
-	if !a.isConnected() || a.runLocked() != nil {
+	if !a.isConnected() {
 		a.putCarry(uids, tries)
 		return
+	}
+	// Under flowMu: no update can start between the check and the start (it
+	// would then miss these accounts), and the record is deleted right
+	// before they start (at most once per record, even after a crash).
+	a.flowMu.Lock()
+	if a.checkHold || (a.flow != nil && a.flow.locked) {
+		a.flowMu.Unlock()
+		a.putCarry(uids, tries)
+		return
+	}
+	if err := a.store.ClearResume(); err != nil {
+		a.store.Logger().Warn("app: clear resume record", "err", err)
 	}
 	a.acctMu.Lock()
 	a.noteStatesLocked()
 	start := a.runnableLocked(uids)
 	a.eng.Start(start...)
 	a.acctMu.Unlock()
+	a.flowMu.Unlock()
 	a.store.Logger().Info("app: accounts started again after the update", "accounts", len(start))
 }
 
@@ -587,18 +612,20 @@ func (a *App) InstallUpdate() error {
 	if err != nil {
 		return a.endUpdate(err)
 	}
-	live := a.liveList()
 	a.flowMu.Lock()
-	a.flow.locked = true
+	a.flow.locked = true // before reading the running accounts: no Start slips in
 	a.flowMu.Unlock()
+	live := a.liveList()
 	a.setUpdState(UpdateState{Phase: phaseFinishing, Version: rel.Version, InFlight: a.inFlight()}, time.Time{})
 	a.drainUpdate()
-	carry, _ := a.takeCarry() // saved by the last update, not started yet
+	carry, tries := a.takeCarry() // saved by the last update, not started yet
 	live = append(live, carry...)
 	if err := a.install(rel, path, dir, live); err != nil {
 		// No update after all: carry on where the user was.
 		if restart := a.keepRestart(live); len(restart) > 0 && a.isConnected() {
 			a.eng.Start(restart...)
+		} else {
+			a.putCarry(carry, tries) // cannot start now: keep them for later
 		}
 		return a.endUpdate(err)
 	}

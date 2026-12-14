@@ -254,6 +254,9 @@ type App struct {
 	// tests can shorten it); updStarted keeps that check to one loop.
 	updateEvery time.Duration
 	updStarted  atomic.Bool
+	// firstChecked: the first update check of the loop has answered (or
+	// failed); before that the saved manifest must not decide on Connect.
+	firstChecked atomic.Bool
 
 	// Update under way (app_update.go). flowMu guards the fields below.
 	flowMu   sync.Mutex
@@ -596,9 +599,10 @@ func (a *App) Connect(token string) (l4l.Profile, error) {
 	a.gen++
 	a.profMu.Unlock()
 	a.startProfileRefresh(false)
-	if !a.startUpdateChecks() {
-		// Checks already run: start the saved accounts of the last update
-		// now (the first check does it otherwise), unless an update is due.
+	if !a.startUpdateChecks() && a.firstChecked.Load() {
+		// Checks already run and the first one has answered: start the
+		// saved accounts of the last update now, unless an update is due.
+		// (Before that answer the first check does it.)
 		go a.afterCheck()
 	}
 	a.statusTh.kick()
@@ -1453,6 +1457,7 @@ func (a *App) startUpdateChecks() bool {
 			if _, err := a.checkUpdate(a.base); err != nil && a.base.Err() == nil {
 				a.store.Logger().Info("app: update check failed", "err", err)
 			}
+			a.firstChecked.Store(true)
 			if a.base.Err() == nil {
 				a.afterCheck()
 			}

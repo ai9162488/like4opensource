@@ -1000,7 +1000,7 @@ func TestResumeAfterMandatoryUpdate(t *testing.T) {
 
 // A record left by an update that did not apply (same version as the
 // running one), or an old one, still restarts its accounts once, and is
-// cleared. Without a connection it is dropped.
+// cleared. Without a connection it is kept until Connect.
 func TestResumeRecordStaleOrNotApplied(t *testing.T) {
 	for _, c := range []struct {
 		name      string
@@ -1041,8 +1041,8 @@ func TestResumeRecordStaleOrNotApplied(t *testing.T) {
 			if got := strings.Join(eng.startedUIDs(), ","); got != c.want {
 				t.Fatalf("restarted %q, want %q", got, c.want)
 			}
-			if _, found, _ := e.store.LoadResume(); found {
-				t.Error("record not cleared")
+			if _, found, _ := e.store.LoadResume(); found != !c.connected {
+				t.Errorf("record on disk: %v", found)
 			}
 		})
 	}
@@ -1619,5 +1619,136 @@ func TestResumeAfterConnectRespectsMandatory(t *testing.T) {
 	}
 	if rec := e.savedAtInstall(); rec == nil || strings.Join(rec.UIDs, ",") != "1001" {
 		t.Fatalf("record %+v", rec)
+	}
+}
+
+// A crash after startup, before the saved accounts start, keeps them: the
+// record stays on disk (as "no install pending", the failed install counted
+// once). Once they start the record is gone, so a crash after that does not
+// start them twice.
+func TestResumeRecordSurvivesCrashBeforeStart(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The install of 0.1.3 did not apply: this is still 0.1.2.
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.2", ToVersion: "0.1.3", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	blocked := func(ctx context.Context) (*selfupdate.Release, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	for i := 0; i < 2; i++ { // two crashes in a row before the first check answers
+		eng := &fakeRunner{}
+		e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+		e.app.d.FetchManifest = blocked
+		e.app.startup(context.Background())
+		rec, found, _ := e.store.LoadResume()
+		if !found || strings.Join(rec.UIDs, ",") != "1001" || rec.FromVersion != "0.1.2" || rec.InstallerRan || rec.Tries != 1 {
+			t.Fatalf("crash %d: record %+v found=%v", i, rec, found)
+		}
+		if len(eng.startedUIDs()) != 0 {
+			t.Fatal("started before the first check")
+		}
+		e.app.stopBase() // crash: no shutdown
+	}
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.2", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.app.startup(context.Background())
+	waitUntil(t, "restart", func() bool { return len(eng.startedUIDs()) > 0 })
+	if got := strings.Join(eng.startedUIDs(), ","); got != "1001" {
+		t.Fatalf("restarted %q", got)
+	}
+	if _, found, _ := e.store.LoadResume(); found {
+		t.Fatal("record kept after the accounts started")
+	}
+	e.app.stopBase() // crash after the start
+	eng2 := &fakeRunner{}
+	again := newUpdEnv(t, dir, "0.1.2", eng2, nil)
+	again.manifest = e.manifest
+	again.app.startup(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if len(eng2.startedUIDs()) != 0 {
+		t.Fatalf("started twice: %v", eng2.startedUIDs())
+	}
+}
+
+// Disconnect + Connect while the first update check is still running: the
+// saved (possibly rolled back) manifest does not decide; the first check
+// does. Here it finds the rollback: no update, the saved accounts start once.
+func TestConnectBeforeFirstCheckWaitsForIt(t *testing.T) {
+	dir := seedDir(t, acc("1001"))
+	pre, err := vault.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pre.SaveResume(vault.Resume{UIDs: []string{"1001"}, FromVersion: "0.1.0", ToVersion: "0.1.1", SavedAt: time.Now(), InstallerRan: true}); err != nil {
+		t.Fatal(err)
+	}
+	pre.Close()
+	eng := &fakeRunner{}
+	e := newUpdEnv(t, dir, "0.1.1", eng, mandatoryManifest())
+	release := make(chan struct{})
+	e.app.d.FetchManifest = func(ctx context.Context) (*selfupdate.Release, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &selfupdate.Release{Version: "0.1.1", URL: "https://example.test/s.exe", SHA256: "ab"}, nil
+	}
+	e.app.startup(context.Background())
+	e.app.Disconnect()
+	if _, err := e.app.Connect("l4l_test_token_0123456789"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if len(eng.startedUIDs()) != 0 || eng.enteredCount() != 0 || e.installCount() != 0 {
+		t.Fatal("decided before the first check answered")
+	}
+	close(release)
+	waitUntil(t, "restart", func() bool { return len(eng.startedUIDs()) > 0 })
+	time.Sleep(30 * time.Millisecond)
+	if got := strings.Join(eng.startedUIDs(), ","); got != "1001" || eng.enteredCount() != 0 || e.installCount() != 0 {
+		t.Fatalf("started %q entered %d installs %d", got, eng.enteredCount(), e.installCount())
+	}
+}
+
+// "Update now" fails while the tool was disconnected meanwhile: the saved
+// accounts of the last update it took along are kept (memory and disk).
+func TestUpdateNowFailedWhileDisconnectedKeepsCarry(t *testing.T) {
+	dir := seedDir(t, acc("1001"), acc("1002"))
+	eng := &fakeRunner{}
+	eng.setSnap(engine.AccountStatus{UID: "1001", State: engine.Running})
+	e := newUpdEnv(t, dir, "0.1.1", eng, nil)
+	e.manifest = &selfupdate.Release{Version: "0.1.2", URL: "https://example.test/s.exe", SHA256: "ab"}
+	e.installErr = errors.New("blocked")
+	e.dlBlock = make(chan struct{})
+	e.app.flowMu.Lock()
+	e.app.carry, e.app.carryTo = []string{"1002"}, "0.1.1"
+	e.app.flowMu.Unlock()
+	if _, err := e.app.checkUpdate(e.app.base); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- e.app.InstallUpdate() }()
+	waitUntil(t, "downloading", func() bool { return len(phases(e.ui)) > 0 })
+	e.app.Disconnect()
+	close(e.dlBlock)
+	if err := <-done; err == nil {
+		t.Fatal("installer error lost")
+	}
+	e.app.flowMu.Lock()
+	kept := strings.Join(e.app.carry, ",")
+	e.app.flowMu.Unlock()
+	if kept != "1002" {
+		t.Fatalf("carry %q", kept)
+	}
+	if rec, found, _ := e.store.LoadResume(); !found || strings.Join(rec.UIDs, ",") != "1002" || rec.InstallerRan {
+		t.Fatalf("record %+v found=%v", rec, found)
 	}
 }

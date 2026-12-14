@@ -469,7 +469,11 @@ func (r *Runner) Updating() bool {
 // UpdateIdle returns a channel that closes once update mode is on and no
 // account is in the middle of a cycle (fetch, job, report). It never closes
 // when update mode is never entered.
-func (r *Runner) UpdateIdle() <-chan struct{} { return r.idle }
+func (r *Runner) UpdateIdle() <-chan struct{} {
+	r.uMu.Lock()
+	defer r.uMu.Unlock()
+	return r.idle
+}
 
 // RunningAtUpdate lists the accounts whose loops were alive when update mode
 // began (in the order they were first seen), so the app can start them again
@@ -486,7 +490,31 @@ func (r *Runner) RunningAtUpdate() []string {
 // are reported, then UpdateIdle closes. Calling it again does nothing.
 func (r *Runner) EnterUpdateMode() { r.enterUpdateMode() }
 
-// enterUpdateMode stops all fetching for good (until the app restarts).
+// ExitUpdateMode ends update mode without an update: the owner withdrew the
+// release while the app waited to install it. Accounts fetch again once
+// started; a later EnterUpdateMode works as the first one (fresh
+// UpdateIdle). Doing nothing when update mode is off.
+func (r *Runner) ExitUpdateMode() {
+	r.mu.Lock()
+	r.uMu.Lock()
+	if !r.updating {
+		r.uMu.Unlock()
+		r.mu.Unlock()
+		return
+	}
+	r.updating = false
+	r.atUpdate = nil
+	r.idle = make(chan struct{})
+	r.idleClosed = false
+	r.rechecks = 0
+	r.recheckEnd = time.Time{}
+	r.uMu.Unlock()
+	r.mu.Unlock()
+	r.log().Info("engine: update mode ended, no update to install")
+	r.changed()
+}
+
+// enterUpdateMode stops all fetching (until ExitUpdateMode or the app restarts).
 // Loops still working finish their cycle, then end.
 func (r *Runner) enterUpdateMode() {
 	r.mu.Lock()

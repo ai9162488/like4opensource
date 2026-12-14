@@ -1589,3 +1589,38 @@ func TestEnterUpdateModeFromApp(t *testing.T) {
 		t.Fatal("fetch after update mode")
 	}
 }
+
+// The owner withdrew the release while the app waited to install it:
+// ExitUpdateMode lets the accounts fetch again once started, and a later
+// update mode works like the first one (a fresh UpdateIdle, a new list).
+func TestExitUpdateModeFetchesAgain(t *testing.T) {
+	e := newEnv(t, acct("A", fb.LoginToken))
+	e.api.mu.Lock()
+	e.api.fallback = func(uid string, n int) ([]l4l.Task, error) {
+		return nil, &l4l.APIError{Code: l4l.CodeEmpty}
+	}
+	e.api.mu.Unlock()
+	e.r.ExitUpdateMode() // off already: nothing
+	e.r.EnterUpdateMode()
+	old := e.r.UpdateIdle()
+	if !closed(old) {
+		t.Fatal("UpdateIdle open with nothing in flight")
+	}
+	e.r.ExitUpdateMode()
+	if e.r.Updating() || closed(e.r.UpdateIdle()) || len(e.r.RunningAtUpdate()) != 0 {
+		t.Fatal("still in update mode after ExitUpdateMode")
+	}
+	e.r.Start("A")
+	waitFor(t, "A fetching", func() bool { return len(e.api.fetchesFor("A")) > 0 })
+	e.r.EnterUpdateMode()
+	if got := e.r.RunningAtUpdate(); !reflect.DeepEqual(got, []string{"A"}) {
+		t.Fatalf("RunningAtUpdate = %v", got)
+	}
+	select {
+	case <-e.r.UpdateIdle():
+	case <-time.After(3 * time.Second):
+		t.Fatal("UpdateIdle never closed")
+	}
+	e.r.StopAll()
+	e.waitIdle()
+}
